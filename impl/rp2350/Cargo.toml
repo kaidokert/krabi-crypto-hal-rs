@@ -1,0 +1,16 @@
+[package]
+name = "krabi-crypto-hal-rp2350"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "Apache-2.0"
+description = "RP2350 hardware cryptography adapter for krabi-crypto-hal."
+
+# Standalone: targets RP2350 Cortex-M33 or Hazard3 RISC-V and pulls its PAC.
+[workspace]
+
+[dependencies]
+krabi-crypto-hal = { path = "../../krabi-crypto-hal" }
+rp235x-pac = "0.2"
+zeroize = { version = "1.8", default-features = false }
