@@ -30,6 +30,8 @@ impl Engine {
 
     pub fn block(&self, block: &[u8; 64]) -> Result<(), ErrorKind> {
         self.wait()?;
+        // RP2350 datasheet §12.13.2 and WDATA (Table 1391): readiness
+        // drops after the 16th word. Each call writes exactly one block.
         for word in block.as_chunks::<4>().0 {
             // SAFETY: WDATA accepts every 32-bit pattern; BSWAP is enabled.
             self.0

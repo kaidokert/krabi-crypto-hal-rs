@@ -49,6 +49,9 @@ impl Hkdf<Sha256> for Rp2350Hash {
     }
 
     fn expand(&mut self, prk: &[u8; 32], info: &[u8], out: &mut [u8]) -> Result<(), ErrorKind> {
+        if out.is_empty() {
+            return Ok(());
+        }
         if out.len() > 255 * 32 {
             return Err(ErrorKind::Length);
         }

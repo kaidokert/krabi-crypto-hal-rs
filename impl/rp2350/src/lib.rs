@@ -6,6 +6,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+use core::sync::atomic::{AtomicU32, Ordering};
 use krabi_crypto_hal::{ErrorKind, ErrorType, Hash, HashParams, State, alg::Sha256};
 #[cfg(not(test))]
 mod engine;
@@ -26,11 +27,22 @@ enum Status {
     Poisoned,
 }
 
+// Only uniqueness matters. No peripheral state is published through this counter.
+fn allocate_instance(next: &AtomicU32) -> Option<u32> {
+    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .ok()
+}
+
 /// Hardware SHA-256 and HKDF-SHA256 machine owning the RP2350 `SHA256` peripheral.
 ///
 /// The chaining value (`SUM0..7`) cannot be restored from software, so finish or
 /// discard the active stream before starting another, including after an update error.
+///
+/// Dropping a token alone leaves the adapter busy until [`Self::reset`].
+/// Dropping the adapter attempts to restore the SHA initial values and clear
+/// the counters. Call [`Self::reset`] first if cleanup must be confirmed.
 pub struct Rp2350Hash {
+    instance: Option<u32>,
     hw: Engine,
     status: Status,
     generation: u64,
@@ -39,8 +51,9 @@ pub struct Rp2350Hash {
 /// Active SHA-256 stream token bound to [`Rp2350Hash`].
 ///
 /// The chaining value lives in the peripheral; this token holds only the buffered
-/// partial block, byte count, and generation counter.
+/// partial block, byte count, adapter identity, generation, and failure flag.
 pub struct Stream {
+    instance: u32,
     generation: u64,
     tail: [u8; 64],
     bytes: u64,
@@ -53,15 +66,27 @@ impl Drop for Stream {
     }
 }
 
+impl Drop for Rp2350Hash {
+    fn drop(&mut self) {
+        if self.status != Status::Idle {
+            let _ = self.hw.restart();
+        }
+    }
+}
+
 impl Rp2350Hash {
     /// Creates a new adapter taking ownership of the RP2350 `SHA256` peripheral.
+    /// If the instance counter is exhausted, starting a stream returns
+    /// [`ErrorKind::Poisoned`] instead of reusing a previous adapter's identity.
     #[cfg(not(test))]
     pub fn new(hw: rp235x_pac::SHA256) -> Self {
         Self::from_engine(Engine(hw))
     }
 
     fn from_engine(hw: Engine) -> Self {
+        static NEXT_INSTANCE: AtomicU32 = AtomicU32::new(0);
         Self {
+            instance: allocate_instance(&NEXT_INSTANCE),
             hw,
             status: Status::Idle,
             generation: 0,
@@ -87,7 +112,10 @@ impl Rp2350Hash {
     }
 
     fn check_stream(&self, s: &Stream) -> Result<(), ErrorKind> {
-        if self.status != Status::Active || s.generation != self.generation {
+        if self.status != Status::Active
+            || self.instance != Some(s.instance)
+            || s.generation != self.generation
+        {
             return Err(ErrorKind::InvalidInput);
         }
         Ok(())
@@ -121,11 +149,13 @@ impl HashParams<Sha256> for Rp2350Hash {
 impl Hash<Sha256> for Rp2350Hash {
     fn init(&mut self) -> Result<State<Sha256, Stream>, ErrorKind> {
         self.require_idle()?;
+        let instance = self.instance.ok_or(ErrorKind::Poisoned)?;
         // Never let a token retained across reset alias a later stream.
         self.generation = self.generation.checked_add(1).ok_or(ErrorKind::Poisoned)?;
         self.reset()?;
         self.status = Status::Active;
         Ok(State::new(Stream {
+            instance,
             generation: self.generation,
             tail: [0; 64],
             bytes: 0,
