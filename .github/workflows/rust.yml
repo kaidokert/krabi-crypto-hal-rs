@@ -225,3 +225,30 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --manifest-path "$MANIFEST" --target thumbv7em-none-eabihf --features ${{ matrix.chip }} --no-deps
       - run: cargo test --manifest-path "$MANIFEST" --features ${{ matrix.chip }} -- --nocapture
+
+  pg26-adapter:
+    name: impl/pg26 [thumbv8m.main-none-eabihf]
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CHIP: efm32pg26b500f3200im68
+      MANIFEST: impl/pg26/Cargo.toml
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv8m.main-none-eabihf
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: impl/pg26
+          key: pg26
+      - run: cargo fmt --manifest-path "$MANIFEST" -- --check
+      - run: cargo clippy --manifest-path "$MANIFEST" --target thumbv8m.main-none-eabihf --features "$CHIP" -- -D warnings
+      - env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --manifest-path "$MANIFEST" --target thumbv8m.main-none-eabihf --features "$CHIP" --no-deps
+      - run: cargo clippy --manifest-path "$MANIFEST" --tests -- -D warnings
+      - run: cargo test --manifest-path "$MANIFEST" -- --nocapture
