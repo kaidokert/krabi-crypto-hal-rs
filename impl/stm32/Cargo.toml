@@ -1,0 +1,46 @@
+[package]
+name = "krabi-crypto-hal-stm32"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "Apache-2.0"
+description = "STM32 hardware cryptography adapters for krabi-crypto-hal."
+
+# Standalone: each chip feature targets an Arm Cortex-M core and pulls its PAC.
+[workspace]
+
+[features]
+default = []
+
+# Select exactly one target device.
+stm32f750 = ["dep:stm32f7", "stm32f7/stm32f750", "_hash-v2", "_cryp", "_rng", "dep:ghash", "dep:subtle"]
+stm32f769 = ["dep:stm32f7", "stm32f7/stm32f769", "_rng"]
+stm32h735 = ["dep:stm32h7", "stm32h7/stm32h735", "_cryp", "_rng", "dep:ghash", "dep:subtle"]
+stm32l562 = ["dep:stm32l5", "stm32l5/stm32l562", "_hash-v2", "_aes-v2", "_pka-v1", "_rng", "dep:ghash", "dep:subtle"]
+stm32h533 = ["dep:stm32h5", "stm32h5/stm32h533", "_hash-v4", "_aes-v3", "_pka-v2", "_rng", "dep:subtle"]
+
+# Internal peripheral IP-block selectors.
+_hash-v2 = []
+_hash-v4 = []
+_cryp = []
+_aes-v2 = []
+_aes-v3 = []
+_pka-v1 = []
+_pka-v2 = []
+_rng = []
+
+[dependencies]
+krabi-crypto-hal = { path = "../../krabi-crypto-hal" }
+rand_core = { version = "0.10", default-features = false }
+subtle = { version = "2.6", default-features = false, optional = true }
+zeroize = { version = "1.8", default-features = false }
+ghash = { version = "0.5", default-features = false, features = ["zeroize"], optional = true }
+stm32f7 = { version = "0.16", default-features = false, optional = true }
+stm32h7 = { version = "0.16", default-features = false, optional = true }
+stm32l5 = { version = "0.16", default-features = false, optional = true }
+stm32h5 = { version = "0.16", default-features = false, optional = true }
+
+[dev-dependencies]
+hmac = { version = "0.13", default-features = false }
+sha2 = { version = "0.11", default-features = false }

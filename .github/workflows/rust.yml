@@ -126,3 +126,38 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --manifest-path "$MANIFEST" --no-deps
       - run: cargo test --manifest-path "$MANIFEST" -- --nocapture
+
+  stm32-adapter:
+    name: impl/stm32 [${{ matrix.chip.feature }}]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        chip:
+          - { feature: stm32f750, target: thumbv7em-none-eabihf }
+          - { feature: stm32f769, target: thumbv7em-none-eabihf }
+          - { feature: stm32h735, target: thumbv7em-none-eabihf }
+          - { feature: stm32l562, target: thumbv8m.main-none-eabihf }
+          - { feature: stm32h533, target: thumbv8m.main-none-eabihf }
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      MANIFEST: impl/stm32/Cargo.toml
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.chip.target }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: impl/stm32
+          key: stm32-${{ matrix.chip.feature }}
+      - run: cargo fmt --manifest-path "$MANIFEST" -- --check
+      - run: cargo clippy --manifest-path "$MANIFEST" --target ${{ matrix.chip.target }} --features ${{ matrix.chip.feature }} -- -D warnings
+      - env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --manifest-path "$MANIFEST" --target ${{ matrix.chip.target }} --features ${{ matrix.chip.feature }} --no-deps
+      - if: matrix.chip.feature == 'stm32h533' || matrix.chip.feature == 'stm32l562'
+        run: cargo test --manifest-path "$MANIFEST" --features ${{ matrix.chip.feature }} -- --nocapture
