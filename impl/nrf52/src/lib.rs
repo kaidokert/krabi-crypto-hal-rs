@@ -105,12 +105,15 @@ impl BlockCipherEnc<Aes128> for NrfEcb {
         key: &Key<Aes128, Self::Key>,
         blocks: &mut [[u8; 16]],
     ) -> Result<(), ErrorKind> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
         if self.poisoned {
             blocks.as_flattened_mut().zeroize();
             return Err(ErrorKind::Poisoned);
         }
         for block in blocks.iter_mut() {
-            match self.hw.encrypt_block(key.as_inner(), *block) {
+            match self.hw.encrypt_block(key.as_inner(), block) {
                 Ok(cipher_text) => *block = *cipher_text,
                 Err(error) => {
                     blocks.as_flattened_mut().zeroize();

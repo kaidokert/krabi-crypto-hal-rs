@@ -11,7 +11,7 @@ impl Engine {
     pub(super) fn encrypt_block(
         &mut self,
         key: &[u8; 16],
-        clear_text: [u8; 16],
+        clear_text: &[u8; 16],
     ) -> Result<Zeroizing<[u8; 16]>, EcbError> {
         let idx = self.calls;
         self.calls += 1;
@@ -83,4 +83,6 @@ fn stall_zeroizes_blocks_and_poisons_adapter() {
         Err(ErrorKind::Poisoned)
     );
     assert_eq!(more, [[0; 16]]);
+    // Empty slice remains a no-op even when poisoned.
+    assert_eq!(ecb.encrypt_blocks(&key, &mut []), Ok(()));
 }

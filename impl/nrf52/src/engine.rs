@@ -9,7 +9,7 @@ use crate::{EcbError, pac};
 /// Polls allowed for one block, which takes about 7 µs.
 const SPIN_LIMIT: usize = 100_000;
 
-#[repr(C)]
+#[repr(C, align(4))]
 struct EcbData {
     key: [u8; 16],
     clear_text: [u8; 16],
@@ -47,7 +47,7 @@ impl Engine {
     pub(super) fn encrypt_block(
         &mut self,
         key: &[u8; 16],
-        clear_text: [u8; 16],
+        clear_text: &[u8; 16],
     ) -> Result<Zeroizing<[u8; 16]>, EcbError> {
         if DMA_POISONED.load(Ordering::Acquire) {
             return Err(EcbError::Stalled);
@@ -59,7 +59,7 @@ impl Engine {
         // can be accessing `DMA_BUF`.
         unsafe {
             core::ptr::write_volatile(core::ptr::addr_of_mut!((*buf).key), *key);
-            core::ptr::write_volatile(core::ptr::addr_of_mut!((*buf).clear_text), clear_text);
+            core::ptr::write_volatile(core::ptr::addr_of_mut!((*buf).clear_text), *clear_text);
             core::ptr::write_volatile(core::ptr::addr_of_mut!((*buf).cipher_text), [0; 16]);
         }
 

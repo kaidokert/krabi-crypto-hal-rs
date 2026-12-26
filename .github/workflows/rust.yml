@@ -224,5 +224,4 @@ jobs:
       - env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --manifest-path "$MANIFEST" --target thumbv7em-none-eabihf --features ${{ matrix.chip }} --no-deps
-      - if: matrix.chip == 'nrf52833'
-        run: cargo test --manifest-path "$MANIFEST" --features ${{ matrix.chip }} -- --nocapture
+      - run: cargo test --manifest-path "$MANIFEST" --features ${{ matrix.chip }} -- --nocapture
