@@ -12,7 +12,7 @@
 //! P-256 generation requires support for wrapped private keys in the SE.
 //! The shared secret and symmetric keys reside in application memory.
 //!
-//! A timeout before submission or a failed TRNG operation poisons the owner.
+//! A TX timeout, mailbox protocol error or TRNG failure poisons the owner.
 //! After submission the SE can still access stack-backed DMA descriptors.
 //! If completion cannot be confirmed, the adapter requests a system reset
 //! before those descriptors can go out of scope.
@@ -70,7 +70,7 @@ pub enum Pg26Error {
     NotClaimed,
     /// Another operation or owner currently holds the mailbox.
     Busy,
-    /// A timeout or failed TRNG operation disabled the adapter until [`Pg26Crypto::recover_after_board_reset`].
+    /// A mailbox or TRNG failure disabled the adapter until [`Pg26Crypto::recover_after_board_reset`].
     Poisoned,
     /// Mailbox TX readiness timed out before submission.
     Timeout,
@@ -170,16 +170,20 @@ impl Pg26Crypto {
 
     /// One-shot hardware SHA-256 digest.
     pub fn sha256(&self, message: &[u8]) -> Result<[u8; 32], Pg26Error> {
-        let mut output = Zeroizing::new([0u8; 32]);
-        with_hardware(|hardware| hardware.sha256(message, &mut output))?;
-        Ok(*output)
+        diagnosed(|| {
+            let mut output = Zeroizing::new([0u8; 32]);
+            with_hardware(|hardware| hardware.sha256(message, &mut output))?;
+            Ok(*output)
+        })
     }
 
     /// One-shot hardware HMAC-SHA256.
     pub fn hmac_sha256(&self, key: &[u8], message: &[u8]) -> Result<[u8; 32], Pg26Error> {
-        let mut out = Zeroizing::new([0; 32]);
-        hmac(key, &[message], &mut out)?;
-        Ok(*out)
+        diagnosed(|| {
+            let mut out = Zeroizing::new([0; 32]);
+            hmac(key, &[message], &mut out)?;
+            Ok(*out)
+        })
     }
 
     /// One-shot HKDF-SHA256 (extract and expand).
@@ -190,9 +194,11 @@ impl Pg26Crypto {
         info: &[u8],
         output: &mut [u8],
     ) -> Result<(), Pg26Error> {
-        let mut prk = Zeroizing::new([0; 32]);
-        extract(salt, ikm, &mut prk).inspect_err(|_| output.zeroize())?;
-        expand(&prk, info, output)
+        diagnosed(|| {
+            let mut prk = Zeroizing::new([0; 32]);
+            extract(salt, ikm, &mut prk).inspect_err(|_| output.zeroize())?;
+            expand(&prk, info, output)
+        })
     }
 }
 
@@ -402,7 +408,7 @@ fn diagnosed<T>(operation: impl FnOnce() -> Result<T, Pg26Error>) -> Result<T, P
     result
 }
 
-/// Global diagnostic for the last HAL crypto operation.
+/// Global diagnostic for the last HAL or one-shot crypto operation.
 ///
 /// Success clears it. Other callers may overwrite it, so prefer the operation's
 /// typed result. RNG and ownership management are independent.
@@ -547,7 +553,10 @@ fn with_hardware<T>(f: impl FnOnce(&mut Hardware) -> Result<T, Pg26Error>) -> Re
     } else {
         f(&mut Hardware)
     };
-    if matches!(&result, Err(Pg26Error::Timeout)) {
+    if matches!(
+        &result,
+        Err(Pg26Error::Timeout | Pg26Error::MailboxProtocol)
+    ) {
         POISONED.store(true, Ordering::Release);
     }
     BUSY.store(false, Ordering::Release);

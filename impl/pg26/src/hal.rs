@@ -3,6 +3,7 @@ use krabi_crypto_hal::alg::Aes128Gcm;
 use krabi_crypto_hal::{Aead, AeadError, AeadImportKey, AeadParams, ErrorKind, ErrorType, Key};
 use krabi_crypto_hal::{Hash, HashParams, HashSnapshot, Hkdf, State, alg::Sha256};
 use krabi_crypto_hal::{KeyExchange, KxParams, Secret, alg::P256};
+use subtle::ConstantTimeEq;
 
 impl ErrorType for Pg26Machine<'_> {
     type Error = Pg26Error;
@@ -108,7 +109,7 @@ impl KeyExchange<P256> for Pg26Machine<'_> {
                     other => other,
                 },
             )?;
-            if full[..32] == [0; 32] {
+            if bool::from(full[..32].ct_eq(&[0; 32])) {
                 return Err(Pg26Error::InvalidPeer);
             }
             shared.copy_from_slice(&full[..32]);
@@ -147,11 +148,9 @@ impl Hash<Sha256> for Pg26Machine<'_> {
     }
 
     fn digest(&mut self, data: &[u8], out: &mut [u8; 32]) -> Result<(), Self::Error> {
-        diagnosed(|| {
-            out.zeroize();
-            *out = self.0.sha256(data)?;
-            Ok(())
-        })
+        out.zeroize();
+        *out = self.0.sha256(data)?;
+        Ok(())
     }
 }
 

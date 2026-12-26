@@ -190,18 +190,37 @@ fn failed_tail_command_stops_retries() {
 #[test]
 fn poisoned_mailbox_never_runs_a_waiting_operation() {
     let _guard = test_guard();
-    let _owner = Pg26Crypto::reserve().unwrap();
-    let result = with_hardware(|_| {
+    for fault in [Pg26Error::Timeout, Pg26Error::MailboxProtocol] {
+        unsafe { Pg26Crypto::recover_after_board_reset() }.unwrap();
+        let _owner = Pg26Crypto::reserve().unwrap();
+        let result = with_hardware(|_| {
+            assert_eq!(
+                with_hardware::<()>(|_| unreachable!()),
+                Err(Pg26Error::Busy)
+            );
+            Err::<(), _>(fault)
+        });
+        assert_eq!(result, Err(fault));
         assert_eq!(
             with_hardware::<()>(|_| unreachable!()),
-            Err(Pg26Error::Busy)
+            Err(Pg26Error::Poisoned)
         );
-        Err::<(), _>(Pg26Error::Timeout)
-    });
-    assert_eq!(result, Err(Pg26Error::Timeout));
-    assert_eq!(
-        with_hardware::<()>(|_| unreachable!()),
-        Err(Pg26Error::Poisoned)
-    );
-    assert!(!BUSY.load(Ordering::Acquire));
+        assert!(!BUSY.load(Ordering::Acquire));
+    }
+}
+
+#[test]
+fn one_shot_errors_replace_stale_diagnostics() {
+    let _guard = test_guard();
+    let owner = Pg26Crypto::reserve().unwrap();
+    let check = |result: Result<(), Pg26Error>| {
+        assert_eq!(result, Err(Pg26Error::NotClaimed));
+        assert_eq!(last_error(), Some(Pg26Error::NotClaimed));
+    };
+    record_pg26_error(Pg26Error::InvalidPeer);
+    check(owner.sha256(b"abc").map(|_| ()));
+    record_pg26_error(Pg26Error::InvalidPeer);
+    check(owner.hmac_sha256(b"key", b"msg").map(|_| ()));
+    record_pg26_error(Pg26Error::InvalidPeer);
+    check(owner.hkdf_sha256(b"salt", b"ikm", b"info", &mut [0; 32]));
 }
