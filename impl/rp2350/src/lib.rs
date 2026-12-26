@@ -29,8 +29,14 @@ enum Status {
 
 // Only uniqueness matters. No peripheral state is published through this counter.
 fn allocate_instance(next: &AtomicU32) -> Option<u32> {
-    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .ok()
+    let mut id = next.load(Ordering::Relaxed);
+    loop {
+        let successor = id.checked_add(1)?;
+        match next.compare_exchange_weak(id, successor, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(id),
+            Err(current) => id = current,
+        }
+    }
 }
 
 /// Hardware SHA-256 and HKDF-SHA256 machine owning the RP2350 `SHA256` peripheral.
