@@ -19,8 +19,8 @@ struct EcbData {
 struct StaticDmaBuf(UnsafeCell<EcbData>);
 
 // SAFETY: `StaticDmaBuf` is accessed exclusively through `&mut Engine`, which
-// owns the singleton `pac::ECB` peripheral, and is permanently locked out once
-// `DMA_POISONED` is set after an unacknowledged stall.
+// owns the singleton `pac::ECB` peripheral. Once `DMA_POISONED` is set after an
+// unacknowledged stall it is scrubbed once and never accessed again.
 unsafe impl Sync for StaticDmaBuf {}
 
 // Static RAM buffer so EasyDMA never references a freed stack frame if a
@@ -84,6 +84,10 @@ impl Engine {
                 ecb.events_errorecb.read().bits() != 0 || ecb.events_endecb.read().bits() != 0
             }) {
                 DMA_POISONED.store(true, Ordering::Release);
+                // SAFETY: `DMA_BUF` is static and never read again once poisoned, so a
+                // late EasyDMA access can at most read zeros or leave one ciphertext
+                // block; neither exposes the key.
+                unsafe { scrub(buf) };
                 return Err(EcbError::Stalled);
             }
         }
@@ -101,16 +105,26 @@ impl Engine {
             None
         };
 
-        // SAFETY: EasyDMA is idle (`ENDECB` or `ERRORECB` observed); scrub RAM.
-        unsafe {
-            core::ptr::write_volatile(core::ptr::addr_of_mut!((*buf).key), [0; 16]);
-            core::ptr::write_volatile(core::ptr::addr_of_mut!((*buf).clear_text), [0; 16]);
-            core::ptr::write_volatile(core::ptr::addr_of_mut!((*buf).cipher_text), [0; 16]);
-        }
-        compiler_fence(Ordering::SeqCst);
+        // SAFETY: EasyDMA is idle (`ENDECB` or `ERRORECB` observed).
+        unsafe { scrub(buf) };
 
         out.ok_or(EcbError::Aborted)
     }
+}
+
+/// Zeroes the key, plaintext, and ciphertext in the DMA buffer.
+///
+/// # Safety
+///
+/// `buf` must point to `DMA_BUF`, and the caller must hold `&mut Engine`.
+unsafe fn scrub(buf: *mut EcbData) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*buf).key), [0; 16]);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*buf).clear_text), [0; 16]);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*buf).cipher_text), [0; 16]);
+    }
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// Clears both events and reads one back so the writes land before the next task starts.
