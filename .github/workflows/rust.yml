@@ -193,3 +193,35 @@ jobs:
         run: cargo doc --manifest-path "$MANIFEST" --target ${{ matrix.target }} --no-deps
       - if: matrix.target == 'thumbv8m.main-none-eabihf'
         run: cargo test --manifest-path "$MANIFEST" -- --nocapture
+
+  nrf52-adapter:
+    name: impl/nrf52 [${{ matrix.chip }}]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        chip:
+          - nrf52832
+          - nrf52833
+          - nrf52840
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      MANIFEST: impl/nrf52/Cargo.toml
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: impl/nrf52
+          key: nrf52-${{ matrix.chip }}
+      - run: cargo fmt --manifest-path "$MANIFEST" -- --check
+      - run: cargo clippy --manifest-path "$MANIFEST" --target thumbv7em-none-eabihf --features ${{ matrix.chip }} -- -D warnings
+      - env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --manifest-path "$MANIFEST" --target thumbv7em-none-eabihf --features ${{ matrix.chip }} --no-deps
+      - run: cargo test --manifest-path "$MANIFEST" --features ${{ matrix.chip }} -- --nocapture

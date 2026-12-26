@@ -1,0 +1,27 @@
+[package]
+name = "krabi-crypto-hal-nrf52"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "Apache-2.0"
+description = "nRF52 hardware cryptography adapter for krabi-crypto-hal."
+
+# Standalone: each chip feature targets an Arm Cortex-M4F core and pulls its PAC.
+[workspace]
+
+[features]
+default = []
+
+# Select exactly one target device.
+nrf52832 = ["dep:nrf52832-pac"]
+nrf52833 = ["dep:nrf52833-pac"]
+nrf52840 = ["dep:nrf52840-pac"]
+
+[dependencies]
+krabi-crypto-hal = { path = "../../krabi-crypto-hal" }
+cortex-m = "0.7"
+zeroize = { version = "1.8", default-features = false }
+nrf52832-pac = { version = "0.12", optional = true }
+nrf52833-pac = { version = "0.12", optional = true }
+nrf52840-pac = { version = "0.12", optional = true }
