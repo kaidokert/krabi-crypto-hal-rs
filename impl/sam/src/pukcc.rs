@@ -20,6 +20,8 @@ const ZP_ECC_MUL_FAST_SERVICE: u8 = 0x65;
 const ZP_EC_POINT_IS_ON_CURVE_SERVICE: u8 = 0x68;
 const ZP_EC_CONV_PROJ_TO_AFFINE_SERVICE: u8 = 0x56;
 const WRONG_SIGNATURE: u16 = 0x8002;
+#[cfg(feature = "sign")]
+const WRONG_SELECT_NUMBER: u16 = 0x8003;
 const POINT_IS_NOT_ON_CURVE: u16 = 0x8004;
 const CRYPTO_RAM_END: usize = CRYPTO_RAM + 0x1000;
 
@@ -247,7 +249,8 @@ fn self_test_inner() -> SelfTestResult {
 ///
 /// Values are unsigned big-endian byte strings. Operands wider than the
 /// modulus are reduced before invoking the ROM service, and the result is
-/// left-padded to the exact modulus width.
+/// left-padded to the exact modulus width. Crypto RAM is cleared afterwards,
+/// and `output` is zeroed on failure.
 pub fn modular_exponentiate(
     base: &[u8],
     exponent: &[u8],
@@ -262,9 +265,14 @@ pub fn modular_exponentiate(
     }
     cortex_m::interrupt::free(|_| {
         normalize_base(base, modulus, output);
-        modular_exponentiate_inner(output, exponent, modulus)?;
-        read_reversed(CRYPTO_RAM + aligned_len(modulus.len()) * 2 + 12, output);
-        Ok(())
+        let result = modular_exponentiate_inner(output, exponent, modulus);
+        if result.is_ok() {
+            read_reversed(CRYPTO_RAM + aligned_len(modulus.len()) * 2 + 12, output);
+        } else {
+            output.fill(0);
+        }
+        zero(CRYPTO_RAM, CRYPTO_RAM_END - CRYPTO_RAM);
+        result
     })
 }
 

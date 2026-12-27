@@ -7,6 +7,7 @@
 //! in progress at once.
 
 use atsamd_hal::pac::Icm;
+use core::cell::UnsafeCell;
 use core::sync::atomic::{Ordering, compiler_fence};
 use cortex_m::asm::dsb;
 use krabi_crypto_hal::alg::Sha256;
@@ -154,25 +155,27 @@ impl Same5xIcm {
             return Ok(());
         }
         let icm = &self.peripheral;
-        let mut aligned = Zeroizing::new(Blocks([0; BLOCK * BATCH]));
-        aligned.0[..data.len()].copy_from_slice(data);
-        let descriptor = Descriptor {
-            address: aligned.0.as_ptr() as u32,
+        // SAFETY: `&mut self` owns the singleton ICM, the only user of
+        // `DMA_AREA`, and the ICM is stopped: `new` and every earlier pass end
+        // in `stop`, and a failed `stop` poisons `self`.
+        let dma = unsafe { &mut *DMA_AREA.0.get() };
+        dma.blocks.0[..data.len()].copy_from_slice(data);
+        dma.descriptor = Descriptor {
+            address: dma.blocks.0.as_ptr() as u32,
             config: RCFG_EOM | RCFG_OTHER_FLAGS_OFF | RCFG_SHA256,
             control: (data.len() / BLOCK - 1) as u32,
             next: 0,
         };
-        let mut area = Zeroizing::new(HashArea([0; 8]));
+        dma.hash.0 = [0; 8];
 
-        icm.ctrl().write(|w| w.swrst().set_bit());
         icm.cfg().write(|w| w.uihash().set_bit().ualgo().sha256());
         for (index, word) in chain.iter().enumerate() {
             icm.uihval(index).write(|w| unsafe { w.bits(*word) });
         }
         icm.dscr()
-            .write(|w| unsafe { w.bits(&descriptor as *const Descriptor as u32) });
+            .write(|w| unsafe { w.bits(&dma.descriptor as *const Descriptor as u32) });
         icm.hash()
-            .write(|w| unsafe { w.bits(&mut *area as *mut HashArea as u32) });
+            .write(|w| unsafe { w.bits(&mut dma.hash as *mut HashArea as u32) });
         // Clear-on-read: discard anything a previous pass left.
         let _ = icm.isr().read();
 
@@ -186,16 +189,20 @@ impl Same5xIcm {
             status |= icm.isr().read().bits();
             status & (ISR_RHC0 | ISR_RBE0) != 0
         });
-        // Stop the ICM whether or not the pass finished, so it no longer
-        // touches these stack buffers once this returns.
-        if let Err(error) = self.stop() {
+        let stopped = self.stop();
+        compiler_fence(Ordering::Acquire);
+        // Volatile, so the compiler does not assume the ICM left the hash area
+        // unchanged. The words are used only if the ICM stopped.
+        let words = Zeroizing::new(unsafe { core::ptr::read_volatile(&dma.hash.0) });
+        // A stalled ICM may still access `DMA_AREA`, but it is static and never
+        // read again once poisoned, so wiping it is safe either way.
+        dma.blocks.zeroize();
+        dma.hash.zeroize();
+        compiler_fence(Ordering::SeqCst);
+        if let Err(error) = stopped {
             self.poisoned = true;
             return Err(error);
         }
-        compiler_fence(Ordering::Acquire);
-        // SAFETY: the ICM has stopped writing the hash area; read it through a
-        // volatile access so the compiler does not assume it unchanged.
-        let words = Zeroizing::new(unsafe { core::ptr::read_volatile(&area.0) });
 
         if !finished || status & ISR_RBE0 != 0 {
             return Err(ErrorKind::Backend);
@@ -306,6 +313,32 @@ impl Drop for Sha256State {
         self.zeroize();
     }
 }
+
+/// The region descriptor, blocks and hash area the ICM reads and writes
+/// over the bus. Static, so a stalled ICM can never reach a freed stack frame.
+#[repr(C)]
+struct DmaArea {
+    descriptor: Descriptor,
+    blocks: Blocks,
+    hash: HashArea,
+}
+
+struct StaticDmaArea(UnsafeCell<DmaArea>);
+
+// SAFETY: accessed only through `&mut Same5xIcm`, which owns the singleton
+// ICM peripheral.
+unsafe impl Sync for StaticDmaArea {}
+
+static DMA_AREA: StaticDmaArea = StaticDmaArea(UnsafeCell::new(DmaArea {
+    descriptor: Descriptor {
+        address: 0,
+        config: 0,
+        control: 0,
+        next: 0,
+    },
+    blocks: Blocks([0; BLOCK * BATCH]),
+    hash: HashArea([0; 8]),
+}));
 
 #[repr(C, align(64))]
 struct Descriptor {

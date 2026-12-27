@@ -2,7 +2,7 @@
 //! HMAC-SHA256.
 
 use krabi_crypto_hal::alg::EcdsaP256;
-use krabi_crypto_hal::{ErrorKind, ErrorType, KeyExchange, Sign, SignParams, SigningKey};
+use krabi_crypto_hal::{ErrorKind, ErrorType, Sign, SignParams, SigningKey};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{Same5xIcm, Same5xPukcc, pukcc};
@@ -33,14 +33,13 @@ impl<'a> Same5xSigner<'a> {
     }
 
     /// Import a big-endian scalar, deriving its public point on the PUKCC.
+    /// A scalar outside `[1, n-1]` is [`ErrorKind::InvalidInput`].
     pub fn import_signing_key(
         &mut self,
         raw: &[u8; 32],
     ) -> Result<SigningKey<EcdsaP256, Same5xP256Key>, ErrorKind> {
         let mut public = [0; 64];
-        let secret =
-            KeyExchange::<krabi_crypto_hal::alg::P256>::generate(self.pukcc, raw, &mut public)?;
-        drop(secret);
+        self.pukcc.p256_public_key(raw, &mut public)?;
         Ok(SigningKey::new(Same5xP256Key {
             scalar: Zeroizing::new(*raw),
             public,
@@ -82,11 +81,12 @@ impl Sign<EcdsaP256> for Same5xSigner<'_> {
             let candidate = nonces.candidate(self.icm)?;
             if pukcc::p256::p256_scalar_valid(&candidate) {
                 let mut result = [0; 64];
-                pukcc::p256::ecdsa_p256_sign(&key.scalar, &digest, &candidate, &mut result)
-                    .map_err(|_| ErrorKind::Backend)?;
-                // No known input reaches a zero component: it needs a k whose
-                // r or s is zero, which occurs with probability about 2^-255.
-                if result[..32] != [0; 32] && result[32..] != [0; 32] {
+                let accepted =
+                    pukcc::p256::ecdsa_p256_sign(&key.scalar, &digest, &candidate, &mut result)
+                        .map_err(|_| ErrorKind::Backend)?;
+                // No known input reaches a rejection: it needs a k whose r or
+                // s is zero, which occurs with probability about 2^-255.
+                if accepted && result[..32] != [0; 32] && result[32..] != [0; 32] {
                     // The public key was derived on import, so only the
                     // signature needs checking.
                     if !pukcc::ecdsa_p256_verify(&key.public, input, &result)

@@ -7,7 +7,7 @@ use super::{
     near, scalar_in_range, self_test_inner, write_reversed_padded, zero,
 };
 #[cfg(feature = "sign")]
-use super::{Header, Service, read_reversed};
+use super::{Header, Service, WRONG_SELECT_NUMBER, read_reversed};
 
 #[cfg(feature = "sign")]
 const ZP_ECDSA_GENERATE_ENTRY: usize = 0x0200_0029;
@@ -109,14 +109,16 @@ pub(crate) fn p256_point_valid(point: &[u8; 64]) -> Result<bool, Error> {
 /// and power follow the bits of `k`.
 ///
 /// `scalar` and `k` must lie in [1, n-1] and `digest` must be below n; the
-/// caller checks both. A zero r or s is returned as written, for the caller
-/// to treat as a rejected nonce. Crypto RAM is cleared afterwards.
+/// caller checks both. Returns `Ok(false)` with `signature` zeroed when the
+/// ROM rejects `k` (`PUKCL_WRONG_SELECT_NUMBER`); a zero r or s is returned
+/// as written. The caller treats either as a rejected nonce. Crypto RAM is
+/// cleared afterwards.
 pub(crate) fn ecdsa_p256_sign(
     scalar: &[u8; 32],
     digest: &[u8; 32],
     k: &[u8; 32],
     signature: &mut [u8; 64],
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     cortex_m::interrupt::free(|_| {
         const LEN: usize = 32;
         const MODULUS: usize = CRYPTO_RAM;
@@ -161,15 +163,17 @@ pub(crate) fn ecdsa_p256_sign(
                 padding: 0,
             };
             call(&mut generate);
-            if generate.header.status != 0 {
-                return Err(Error::Hardware(generate.header.status));
+            match generate.header.status {
+                0 => {}
+                WRONG_SELECT_NUMBER => return Ok(false),
+                status => return Err(Error::Hardware(status)),
             }
             read_reversed(POINT_A, &mut signature[..LEN]);
             read_reversed(POINT_A_Y, &mut signature[LEN..]);
-            Ok(())
+            Ok(true)
         })();
         zero(CRYPTO_RAM, CRYPTO_RAM_END - CRYPTO_RAM);
-        if result.is_err() {
+        if result != Ok(true) {
             signature.fill(0);
         }
         result

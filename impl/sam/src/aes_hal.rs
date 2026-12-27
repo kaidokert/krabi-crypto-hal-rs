@@ -9,7 +9,7 @@ use krabi_crypto_hal::{
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::aes_core::{ecb, gcm};
+use crate::aes_core::{Failure, ecb, gcm};
 
 /// Imported AES-128-GCM key for [`Same5xAes`], zeroized on drop.
 pub struct Same5xAesGcmKey(Zeroizing<[u8; 16]>);
@@ -24,9 +24,14 @@ impl ZeroizeOnDrop for Same5xAesKey {}
 /// Hardware AES-128 / AES-128-GCM machine owning the SAM D5x/E5x `AES` peripheral.
 ///
 /// The board must enable the `AES` APB clock before constructing this adapter.
+///
+/// If a reset ever times out, the key registers may still hold a key: every
+/// later call returns [`ErrorKind::Poisoned`] and [`free`](Self::free) keeps
+/// the peripheral.
 pub struct Same5xAes {
     peripheral: Aes,
     countermeasure_seed: u32,
+    poisoned: bool,
 }
 
 impl Same5xAes {
@@ -42,12 +47,30 @@ impl Same5xAes {
             } else {
                 countermeasure_seed
             },
+            poisoned: false,
         }
     }
 
-    /// Releases the underlying `AES` peripheral.
-    pub fn free(self) -> Aes {
-        self.peripheral
+    /// Releases the underlying `AES` peripheral, or returns `Err(self)` if a
+    /// failed reset left the adapter poisoned.
+    pub fn free(self) -> Result<Aes, Self> {
+        if self.poisoned {
+            Err(self)
+        } else {
+            Ok(self.peripheral)
+        }
+    }
+
+    /// Map a failed operation to its error, poisoning `self` if the key
+    /// registers may not have been cleared.
+    fn fail(&mut self, failure: Failure) -> ErrorKind {
+        match failure {
+            Failure::Stalled => ErrorKind::Backend,
+            Failure::ResetStalled => {
+                self.poisoned = true;
+                ErrorKind::Poisoned
+            }
+        }
     }
 
     fn next_seed(&mut self) -> u32 {
@@ -71,6 +94,9 @@ impl AeadParams<Aes128Gcm> for Same5xAes {
 
 impl AeadImportKey<Aes128Gcm> for Same5xAes {
     fn import_key(&mut self, raw: &[u8; 16]) -> Result<Key<Aes128Gcm, Self::Key>, ErrorKind> {
+        if self.poisoned {
+            return Err(ErrorKind::Poisoned);
+        }
         Ok(Key::new(Same5xAesGcmKey(Zeroizing::new(*raw))))
     }
 }
@@ -85,6 +111,10 @@ impl Aead<Aes128Gcm> for Same5xAes {
         tag: &mut [u8; 16],
     ) -> Result<(), ErrorKind> {
         tag.zeroize();
+        if self.poisoned {
+            buf.zeroize();
+            return Err(ErrorKind::Poisoned);
+        }
         let seed = self.next_seed();
         match gcm(
             &self.peripheral,
@@ -99,10 +129,9 @@ impl Aead<Aes128Gcm> for Same5xAes {
                 *tag = computed;
                 Ok(())
             }
-            Err(_) => {
+            Err(failure) => {
                 buf.zeroize();
-                tag.zeroize();
-                Err(ErrorKind::Backend)
+                Err(self.fail(failure))
             }
         }
     }
@@ -115,8 +144,12 @@ impl Aead<Aes128Gcm> for Same5xAes {
         buf: &mut [u8],
         tag: &[u8; 16],
     ) -> Result<(), AeadError> {
+        if self.poisoned {
+            buf.zeroize();
+            return Err(AeadError);
+        }
         let seed = self.next_seed();
-        let Ok(computed) = gcm(
+        let computed = match gcm(
             &self.peripheral,
             seed,
             &key.as_inner().0,
@@ -124,9 +157,13 @@ impl Aead<Aes128Gcm> for Same5xAes {
             aad,
             buf,
             false,
-        ) else {
-            buf.zeroize();
-            return Err(AeadError);
+        ) {
+            Ok(computed) => computed,
+            Err(failure) => {
+                buf.zeroize();
+                self.fail(failure);
+                return Err(AeadError);
+            }
         };
         if bool::from(computed.ct_eq(tag)) {
             Ok(())
@@ -143,6 +180,9 @@ impl BlockParams<Aes128> for Same5xAes {
 
 impl BlockImportKey<Aes128> for Same5xAes {
     fn import_block_key(&mut self, raw: &[u8; 16]) -> Result<Key<Aes128, Self::Key>, ErrorKind> {
+        if self.poisoned {
+            return Err(ErrorKind::Poisoned);
+        }
         Ok(Key::new(Same5xAesKey(Zeroizing::new(*raw))))
     }
 }
@@ -156,10 +196,14 @@ impl BlockCipherEnc<Aes128> for Same5xAes {
         if blocks.is_empty() {
             return Ok(());
         }
-        let seed = self.next_seed();
-        ecb(&self.peripheral, seed, &key.as_inner().0, blocks).map_err(|_| {
+        if self.poisoned {
             blocks.as_flattened_mut().zeroize();
-            ErrorKind::Backend
+            return Err(ErrorKind::Poisoned);
+        }
+        let seed = self.next_seed();
+        ecb(&self.peripheral, seed, &key.as_inner().0, blocks).map_err(|failure| {
+            blocks.as_flattened_mut().zeroize();
+            self.fail(failure)
         })
     }
 }

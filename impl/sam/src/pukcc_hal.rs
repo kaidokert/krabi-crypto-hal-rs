@@ -45,6 +45,24 @@ impl Same5xPukcc {
         }
         Ok(Self { _private: () })
     }
+
+    /// Derive the public point `x || y` of a P-256 scalar. A scalar outside
+    /// `[1, n-1]` is [`ErrorKind::InvalidInput`]; `public` is zeroed on failure.
+    pub(crate) fn p256_public_key(
+        &mut self,
+        scalar: &[u8; 32],
+        public: &mut [u8; 64],
+    ) -> Result<(), ErrorKind> {
+        public.fill(0);
+        if !pukcc::p256::p256_scalar_valid(scalar) {
+            return Err(ErrorKind::InvalidInput);
+        }
+        let mut point = [0; 65];
+        pukcc::p256_scalar_mult_trusted(scalar, &P256_BASE, &mut point)
+            .map_err(|_| ErrorKind::Backend)?;
+        public.copy_from_slice(&point[1..]);
+        Ok(())
+    }
 }
 
 impl ErrorType for Same5xPukcc {
@@ -137,16 +155,8 @@ impl KeyExchange<P256> for Same5xPukcc {
         entropy: &[u8; 32],
         public: &mut [u8; 64],
     ) -> Result<Secret<P256, Self::Secret>, ErrorKind> {
-        public.fill(0);
-        if !pukcc::p256::p256_scalar_valid(entropy) {
-            return Err(ErrorKind::InvalidInput);
-        }
-        let scalar = Zeroizing::new(*entropy);
-        let mut point = [0; 65];
-        pukcc::p256_scalar_mult_trusted(&scalar, &P256_BASE, &mut point)
-            .map_err(|_| ErrorKind::Backend)?;
-        public.copy_from_slice(&point[1..]);
-        Ok(Secret::new(P256Scalar(scalar)))
+        self.p256_public_key(entropy, public)?;
+        Ok(Secret::new(P256Scalar(Zeroizing::new(*entropy))))
     }
 
     fn agree(

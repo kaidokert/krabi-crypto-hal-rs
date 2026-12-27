@@ -13,6 +13,15 @@ const SPIN_LIMIT: usize = 100_000;
 #[derive(Debug)]
 pub(crate) struct Stalled;
 
+/// Why an operation failed.
+#[derive(Debug)]
+pub(crate) enum Failure {
+    /// A block timed out, but the closing reset cleared the key registers.
+    Stalled,
+    /// The closing reset timed out, so the key registers may still hold the key.
+    ResetStalled,
+}
+
 /// AES-128-GCM with a 96-bit IV on the peripheral, returning the tag. `data`
 /// is zeroed on failure.
 pub(crate) fn gcm(
@@ -23,13 +32,9 @@ pub(crate) fn gcm(
     aad: &[u8],
     data: &mut [u8],
     encrypt: bool,
-) -> Result<[u8; 16], Stalled> {
+) -> Result<[u8; 16], Failure> {
     let result = gcm_inner(aes, countermeasure_seed, key, iv, aad, data, encrypt);
-    let reset = reset(aes);
-    if result.is_err() || reset.is_err() {
-        data.zeroize();
-    }
-    reset.and(result)
+    finish(aes, result, data)
 }
 
 fn gcm_inner(
@@ -77,7 +82,7 @@ pub(crate) fn ecb(
     countermeasure_seed: u32,
     key: &[u8; 16],
     blocks: &mut [[u8; 16]],
-) -> Result<(), Stalled> {
+) -> Result<(), Failure> {
     let result = (|| {
         load_ecb(aes, key, countermeasure_seed)?;
         for block in blocks.iter_mut() {
@@ -86,11 +91,21 @@ pub(crate) fn ecb(
         }
         Ok(())
     })();
+    finish(aes, result, blocks.as_flattened_mut())
+}
+
+/// Reset the peripheral after an operation, zeroing `data` unless both the
+/// operation and the reset succeeded.
+fn finish<T>(aes: &Aes, result: Result<T, Stalled>, data: &mut [u8]) -> Result<T, Failure> {
     let reset = reset(aes);
     if result.is_err() || reset.is_err() {
-        blocks.as_flattened_mut().zeroize();
+        data.zeroize();
     }
-    reset.and(result)
+    match (reset, result) {
+        (Err(Stalled), _) => Err(Failure::ResetStalled),
+        (Ok(()), Err(Stalled)) => Err(Failure::Stalled),
+        (Ok(()), Ok(value)) => Ok(value),
+    }
 }
 
 fn generate_hashkey(
