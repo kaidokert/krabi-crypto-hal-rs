@@ -1,6 +1,7 @@
 //! `HASHCRYPT` adapter implementing SHA-256, HKDF-SHA256, AES-128 ECB, and
 //! AES-128-GCM via programmed I/O (no DMA).
 
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use krabi_crypto_hal::alg::{Aes128, Aes128Gcm, Sha256};
@@ -38,9 +39,9 @@ impl ZeroizeOnDrop for Lpc55AesKey {}
 /// [`Lpc55Hashcrypt`] instance.
 ///
 /// The LPC55S6x `HASHCRYPT` peripheral has no mid-hash state reload register,
-/// so starting a new hash, running an AES operation, or reconstructing the
-/// adapter invalidates any unfinalized `Sha256State`; subsequent calls with
-/// that stale state return [`ErrorKind::InvalidInput`].
+/// so only one hash session may be open at a time. Overlapping operations
+/// return [`ErrorKind::Busy`] until the open state is finalized, passed to
+/// [`Hash::discard_state`], or cleared via [`Lpc55Hashcrypt::abort_hash`].
 pub struct Sha256State {
     adapter_id: u32,
     session_id: u64,
@@ -74,7 +75,7 @@ impl Drop for Sha256State {
 /// adapter enters a poisoned state: subsequent operations return
 /// [`ErrorKind::Poisoned`] and [`free`](Self::free) returns `Err(self)`.
 pub struct Lpc55Hashcrypt {
-    peripheral: Option<HASHCRYPT>,
+    peripheral: ManuallyDrop<HASHCRYPT>,
     adapter_id: u32,
     mask_seed: u32,
     next_session_id: u64,
@@ -94,7 +95,7 @@ impl Lpc55Hashcrypt {
             adapter_id = NEXT_ADAPTER_ID.fetch_add(1, Ordering::Relaxed);
         }
         let mut machine = Self {
-            peripheral: Some(peripheral),
+            peripheral: ManuallyDrop::new(peripheral),
             adapter_id,
             mask_seed: if mask_seed == 0 {
                 0x9e37_79b9
@@ -120,17 +121,33 @@ impl Lpc55Hashcrypt {
         if self.poisoned {
             return Err(self);
         }
-        Ok(self
-            .peripheral
-            .take()
-            .expect("peripheral present until free"))
+        // SAFETY: `self` is forgotten immediately after taking `peripheral`,
+        // so `Drop` will not run or touch `peripheral` again.
+        let peripheral = unsafe { ManuallyDrop::take(&mut self.peripheral) };
+        core::mem::forget(self);
+        Ok(peripheral)
+    }
+
+    /// Abort any open SHA-256 session and reset the engine to idle.
+    ///
+    /// Use this to recover if a [`Sha256State`] was dropped without calling
+    /// [`Hash::finalize`] or [`Hash::discard_state`]. Any retained handle from
+    /// the aborted session will subsequently fail with
+    /// [`ErrorKind::InvalidInput`].
+    pub fn abort_hash(&mut self) -> Result<(), ErrorKind> {
+        if self.poisoned {
+            return Err(ErrorKind::Poisoned);
+        }
+        self.clear_engine();
+        if self.poisoned {
+            return Err(ErrorKind::Poisoned);
+        }
+        Ok(())
     }
 
     #[inline]
     fn regs(&self) -> &HASHCRYPT {
-        self.peripheral
-            .as_ref()
-            .expect("peripheral present while alive")
+        &self.peripheral
     }
 
     /// HMAC-SHA256 over the concatenated `parts` (RFC 2104).
@@ -153,6 +170,13 @@ impl Lpc55Hashcrypt {
         parts: &[&[u8]],
         out: &mut [u8; 32],
     ) -> Result<(), ErrorKind> {
+        if self.poisoned {
+            return Err(ErrorKind::Poisoned);
+        }
+        if self.active_hash_session.is_some() {
+            return Err(ErrorKind::Busy);
+        }
+
         let mut block = Zeroizing::new([0u8; SHA256_BLOCK]);
         if key.len() > SHA256_BLOCK {
             let mut digest = Zeroizing::new([0u8; 32]);
@@ -202,9 +226,7 @@ impl Lpc55Hashcrypt {
     /// peripheral does not settle cleanly.
     fn clear_engine(&mut self) {
         self.active_hash_session = None;
-        let Some(hw) = self.peripheral.as_ref() else {
-            return;
-        };
+        let hw = &*self.peripheral;
 
         if self.aes_key_loaded {
             // Overwrite the internal AES key schedule with a zero key before
@@ -219,6 +241,7 @@ impl Lpc55Hashcrypt {
                     .aeskeysz()
                     .bits_128()
             });
+            // NEW_HASH must be written before changing MODE (NXP SDK requirement).
             hw.ctrl.write(|w| w.new_hash().start());
             hw.ctrl.write(|w| w.new_hash().start().mode().aes());
             hw.status.write(|w| w.error().set_bit());
@@ -242,6 +265,7 @@ impl Lpc55Hashcrypt {
             self.aes_key_loaded = false;
         }
 
+        // Write NEW_HASH before transitioning to MODE=DISABLED.
         hw.ctrl.write(|w| w.new_hash().start());
         hw.ctrl.write(|w| w.new_hash().start().mode().disabled());
         hw.status.write(|w| w.error().set_bit());
@@ -299,7 +323,9 @@ impl Lpc55Hashcrypt {
         if self.poisoned {
             return Err(ErrorKind::Poisoned);
         }
-        self.active_hash_session = None;
+        if self.active_hash_session.is_some() {
+            return Err(ErrorKind::Busy);
+        }
 
         // Populate DPA masks before loading the key.
         let masks = [
@@ -389,6 +415,9 @@ impl Lpc55Hashcrypt {
         if self.poisoned {
             return Err(ErrorKind::Poisoned);
         }
+        if self.active_hash_session.is_some() {
+            return Err(ErrorKind::Busy);
+        }
         if (buf.len() as u64) > MAX_GCM_BYTES {
             return Err(ErrorKind::Length);
         }
@@ -468,6 +497,9 @@ impl Hash<Sha256> for Lpc55Hashcrypt {
         if self.poisoned {
             return Err(ErrorKind::Poisoned);
         }
+        if self.active_hash_session.is_some() {
+            return Err(ErrorKind::Busy);
+        }
         let id = self.next_session_id;
         self.next_session_id = id.wrapping_add(1);
         if self.next_session_id == 0 {
@@ -500,19 +532,22 @@ impl Hash<Sha256> for Lpc55Hashcrypt {
         }
         let inner = state.as_inner_mut();
         if inner.failed {
-            return Err(ErrorKind::Backend);
+            return Err(ErrorKind::Poisoned);
         }
         if !self.matches_session(inner) {
-            inner.failed = true;
             return Err(ErrorKind::InvalidInput);
         }
 
+        // Validate length before touching state or hardware so a length
+        // error leaves the running hash intact.
+        let new_length = u64::try_from(data.len())
+            .ok()
+            .and_then(|n| inner.length.checked_add(n))
+            .filter(|total| *total <= MAX_SHA256_BYTES)
+            .ok_or(ErrorKind::Length)?;
+
         let result = (|| {
-            inner.length = u64::try_from(data.len())
-                .ok()
-                .and_then(|n| inner.length.checked_add(n))
-                .filter(|total| *total <= MAX_SHA256_BYTES)
-                .ok_or(ErrorKind::Length)?;
+            inner.length = new_length;
 
             let tail_len = usize::from(inner.tail_len);
             if tail_len > 0 {
@@ -559,7 +594,7 @@ impl Hash<Sha256> for Lpc55Hashcrypt {
         let inner = state.as_inner();
         if inner.failed {
             out.zeroize();
-            return Err(ErrorKind::Backend);
+            return Err(ErrorKind::Poisoned);
         }
         if !self.matches_session(inner) {
             out.zeroize();
@@ -608,7 +643,13 @@ impl Hash<Sha256> for Lpc55Hashcrypt {
         }
         let inner = state.as_inner();
         if inner.failed {
-            return Err(ErrorKind::Backend);
+            if self.matches_session(inner) {
+                self.clear_engine();
+                if self.poisoned {
+                    return Err(ErrorKind::Poisoned);
+                }
+            }
+            return Ok(());
         }
         if !self.matches_session(inner) {
             // Reject stale state without disturbing a newer active session.
@@ -633,6 +674,10 @@ impl Hkdf<Sha256> for Lpc55Hashcrypt {
         if self.poisoned {
             out.zeroize();
             return Err(ErrorKind::Poisoned);
+        }
+        if self.active_hash_session.is_some() {
+            out.zeroize();
+            return Err(ErrorKind::Busy);
         }
         if out.len() > 255 * 32 {
             out.zeroize();
@@ -679,6 +724,10 @@ impl BlockCipherEnc<Aes128> for Lpc55Hashcrypt {
         if self.poisoned {
             blocks.as_flattened_mut().zeroize();
             return Err(ErrorKind::Poisoned);
+        }
+        if self.active_hash_session.is_some() {
+            blocks.as_flattened_mut().zeroize();
+            return Err(ErrorKind::Busy);
         }
         if blocks.is_empty() {
             return Ok(());
