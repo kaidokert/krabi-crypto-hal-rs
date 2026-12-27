@@ -4,15 +4,15 @@
 //! `efm32pg26b500f3200im68`. Only one part may be selected in the application.
 //!
 //! Board code owns SEMAILBOX clocking, TrustZone attribution, interrupt policy,
-//! and linker placement. After those prerequisites are established it may
-//! claim [`Pg26Crypto`]. This crate serializes the mailbox, bounds every wait,
-//! decodes SE responses, and wipes failed decryption and derivation output.
+//! and linker placement. Once those are configured, claim [`Pg26Crypto`]. This
+//! crate serializes the mailbox, bounds every wait, decodes SE responses, and
+//! wipes failed outputs.
 //!
 //! Borrow [`Pg26Crypto::machine`] and [`Pg26Crypto::rng`] from the same owner.
-//! P-256 generation requires support for wrapped private keys in the SE.
-//! The shared secret and symmetric keys reside in application memory.
+//! P-256 generation requires SE wrapped-key support. The shared secret and
+//! symmetric keys reside in application memory.
 //!
-//! A TX timeout, mailbox protocol error or TRNG failure poisons the owner.
+//! A TX timeout, mailbox protocol error, or TRNG failure poisons the owner.
 //! After submission the SE can still access stack-backed DMA descriptors.
 //! If completion cannot be confirmed, the adapter requests a system reset
 //! before those descriptors can go out of scope.
@@ -148,8 +148,8 @@ impl Pg26Crypto {
     ///
     /// # Safety
     ///
-    /// The board must have reset the host, SE and TRNG, with no pending DMA.
-    /// Drop the old owner before recovery. No external user may access the SE.
+    /// The board must have reset the host, SE, and TRNG, with no pending DMA,
+    /// and no external user may access the SE.
     pub unsafe fn recover_after_board_reset() -> Result<(), Pg26Error> {
         let _exclusive = Self::reserve()?;
         ENTROPY_SEEN.store(false, Ordering::Relaxed);
@@ -208,9 +208,9 @@ impl Drop for Pg26Crypto {
     }
 }
 
-/// Wrapped P-256 private material. The 60-byte blob is the 32-byte scalar
-/// encrypted and authenticated under the device PUF key plus the SE's 28-byte
-/// wrapping overhead. It is unusable off-device and wiped on every drop path.
+/// Wrapped P-256 private material: the 32-byte scalar encrypted and
+/// authenticated under the device PUF key plus 28 bytes of SE wrapping
+/// overhead. Unusable off-device and zeroized on drop.
 pub struct WrappedP256Secret(Zeroizing<[u8; 60]>);
 
 impl Zeroize for WrappedP256Secret {

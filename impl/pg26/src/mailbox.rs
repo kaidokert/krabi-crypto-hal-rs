@@ -226,7 +226,7 @@ impl Hardware {
         let parameters = [key.len() as u32, message_len as u32];
         // The SE manager marks the end of each logical field with REALIGN.
         // Keep the plaintext authorization and message slots even when empty.
-        // Skip empty fragments *inside* the message so only its last link realigns.
+        // Skip empty fragments inside the message so only its last link realigns.
         let mut inputs = [
             Descriptor::input(&[]),
             Descriptor::input(key),
