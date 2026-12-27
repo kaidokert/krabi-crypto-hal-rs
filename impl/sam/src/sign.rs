@@ -81,15 +81,20 @@ impl Sign<EcdsaP256> for Same5xSigner<'_> {
             let candidate = nonces.candidate(self.icm)?;
             if pukcc::p256::p256_scalar_valid(&candidate) {
                 let mut result = [0; 64];
-                let accepted =
-                    pukcc::p256::ecdsa_p256_sign(&key.scalar, &digest, &candidate, &mut result)
-                        .map_err(|_| ErrorKind::Backend)?;
+                let accepted = pukcc::p256::ecdsa_p256_sign(
+                    &self.pukcc.hw,
+                    &key.scalar,
+                    &digest,
+                    &candidate,
+                    &mut result,
+                )
+                .map_err(|_| ErrorKind::Backend)?;
                 // No known input reaches a rejection: it needs a k whose r or
                 // s is zero, which occurs with probability about 2^-255.
                 if accepted && result[..32] != [0; 32] && result[32..] != [0; 32] {
                     // The public key was derived on import, so only the
                     // signature needs checking.
-                    if !pukcc::ecdsa_p256_verify(&key.public, input, &result)
+                    if !pukcc::ecdsa_p256_verify(&self.pukcc.hw, &key.public, input, &result)
                         .map_err(|_| ErrorKind::Backend)?
                     {
                         return Err(ErrorKind::Backend);

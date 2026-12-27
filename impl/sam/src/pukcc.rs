@@ -1,29 +1,21 @@
 //! Minimal bindings to the SAM D5x/E5x PUKCL ROM services.
+//!
+//! Service numbers, ROM entry points, parameter blocks and status codes come
+//! from `atsamd_hal::pukcc::c_abi`; this module places the operands in Crypto
+//! RAM and checks the results.
 
-const SELF_TEST_ENTRY: usize = 0x0200_0055;
-const SELF_TEST_SERVICE: u8 = 0x5b;
-const COMPUTATION_NOT_STARTED: u16 = 0xc001;
-const EXPECTED_LIBRARY_VERSION: u32 = 0x0407_0100;
-const EXPECTED_CHECKSUM_1: u32 = 0x6e70_ddd2;
-const EXPECTED_CHECKSUM_2: u32 = 0x25c8_d64f;
+use atsamd_hal::pukcc::c_abi::{self, PukclHeader, Service};
+use atsamd_hal::pukcc::{
+    ExpModMode, ExpModWindowSize, Pukcc, PukclReturnCode, PukclReturnCodeSevere,
+    PukclReturnCodeWarning,
+};
+
 const CRYPTO_RAM: usize = 0x0201_1000;
-const REDMOD_ENTRY: usize = 0x0200_0009;
-const EXPMOD_ENTRY: usize = 0x0200_0081;
-const ZP_ECDSA_VERIFY_ENTRY: usize = 0x0200_002d;
-const ZP_ECC_MUL_FAST_ENTRY: usize = 0x0200_0041;
-const ZP_EC_POINT_IS_ON_CURVE_ENTRY: usize = 0x0200_008d;
-const ZP_EC_CONV_PROJ_TO_AFFINE_ENTRY: usize = 0x0200_0085;
-const REDMOD_SERVICE: u8 = 0x50;
-const EXPMOD_SERVICE: u8 = 0x6c;
-const ZP_ECDSA_VERIFY_SERVICE: u8 = 0x55;
-const ZP_ECC_MUL_FAST_SERVICE: u8 = 0x65;
-const ZP_EC_POINT_IS_ON_CURVE_SERVICE: u8 = 0x68;
-const ZP_EC_CONV_PROJ_TO_AFFINE_SERVICE: u8 = 0x56;
-const WRONG_SIGNATURE: u16 = 0x8002;
-#[cfg(feature = "sign")]
-const WRONG_SELECT_NUMBER: u16 = 0x8003;
-const POINT_IS_NOT_ON_CURVE: u16 = 0x8004;
 const CRYPTO_RAM_END: usize = CRYPTO_RAM + 0x1000;
+/// RedMod: compute the reduction constant only (`PUKCL_REDMOD_SETUP`).
+const REDMOD_SETUP: u16 = 0x0100;
+/// ExpMod: the exponent is in Crypto RAM (`PUKCL_EXPMOD_EXPINPUKCCRAM`).
+const EXPMOD_EXPONENT_IN_CRYPTO_RAM: u16 = 0x0002;
 
 pub(crate) mod p256;
 
@@ -32,217 +24,57 @@ pub enum Error {
     InvalidModulus,
     InvalidOperand,
     OutputSize,
+    /// The ROM self-test failed: wrong library version, checksum or status.
+    SelfTest,
+    /// A ROM service returned this `PUKCL` status.
     Hardware(u16),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SelfTestResult {
-    pub library_version: u32,
-    pub accelerator_version: u32,
-    pub checksum_1: u32,
-    pub checksum_2: u32,
-    pub status: u16,
-}
-
-impl SelfTestResult {
-    pub fn passed(&self) -> bool {
-        self.status == 0
-            && self.library_version == EXPECTED_LIBRARY_VERSION
-            && self.checksum_1 == EXPECTED_CHECKSUM_1
-            && self.checksum_2 == EXPECTED_CHECKSUM_2
-    }
-}
-
+/// The block the ROM reads: the common header, then service `P`'s own
+/// parameters at the offset `c_abi::PukclParams` gives its union.
 #[repr(C)]
-struct Header {
-    service: u8,
-    subservice: u8,
-    option: u16,
-    specific: u32,
-    status: u16,
-    padding_0: u16,
-    padding_1: u32,
+struct Call<P> {
+    header: PukclHeader,
+    params: P,
 }
 
-#[repr(C)]
-struct SelfTestParameters {
-    header: Header,
-    library_version: u32,
-    accelerator_version: u32,
-    checksum_1: u32,
-    checksum_2: u32,
-    step: u8,
-    padding: [u8; 3],
-}
-
-#[repr(C)]
-struct RedModParameters {
-    header: Header,
-    modulus_base: u16,
-    constant_base: u16,
-    modulus_len: u16,
-    result_base: u16,
-    padding_0: u16,
-    padding_1: u16,
-    workspace_base: u16,
-}
-
-#[repr(C)]
-struct ExpModParameters {
-    header: Header,
-    value_base: u16,
-    modulus_base: u16,
-    constant_base: u16,
-    precomputed_base: u16,
-    exponent_base: *const u8,
-    modulus_len: u16,
-    exponent_len: u16,
-    blinding: u8,
-    padding_0: u8,
-    padding_1: u16,
-}
-
-#[repr(C)]
-struct ZpEcdsaVerifyParameters {
-    header: Header,
-    point_a_base: u16,
-    order_base: u16,
-    modulus_base: u16,
-    constant_base: u16,
-    public_key_base: u16,
-    signature_base: u16,
-    curve_a_base: u16,
-    hash_base: u16,
-    workspace_base: u16,
-    modulus_len: u16,
-    scalar_len: u16,
-    padding: u16,
-}
-
-#[repr(C)]
-struct ZpEccMulFastParameters {
-    header: Header,
-    point_base: u16,
-    modulus_base: u16,
-    constant_base: u16,
-    scalar_base: u16,
-    curve_a_base: u16,
-    workspace_base: u16,
-    modulus_len: u16,
-    scalar_len: u16,
-}
-
-#[repr(C)]
-struct ZpEcPointIsOnCurveParameters {
-    header: Header,
-    modulus_base: u16,
-    constant_base: u16,
-    modulus_len: u16,
-    curve_a_base: u16,
-    curve_b_base: u16,
-    point_base: u16,
-    workspace_base: u16,
-    padding_0: u16,
-    padding_1: u16,
-}
-
-#[repr(C)]
-struct ZpEcConvProjToAffineParameters {
-    header: Header,
-    modulus_base: u16,
-    constant_base: u16,
-    modulus_len: u16,
-    point_base: u16,
-    padding: u16,
-    workspace_base: u16,
-}
-
-const _: () = assert!(core::mem::size_of::<Header>() == 16);
-const _: () = assert!(core::mem::size_of::<SelfTestParameters>() == 36);
-const _: () = assert!(core::mem::size_of::<RedModParameters>() == 32);
-const _: () = assert!(core::mem::size_of::<ExpModParameters>() == 36);
-const _: () = assert!(core::mem::size_of::<ZpEcdsaVerifyParameters>() == 40);
-const _: () = assert!(core::mem::size_of::<ZpEccMulFastParameters>() == 32);
-const _: () = assert!(core::mem::size_of::<ZpEcPointIsOnCurveParameters>() == 36);
-const _: () = assert!(core::mem::size_of::<ZpEcConvProjToAffineParameters>() == 28);
-
-/// A PUKCL ROM service and its parameter block.
-///
-/// # Safety
-///
-/// `ENTRY` is the ROM entry point of the service whose parameter block has
-/// the layout of `Self`.
-unsafe trait Service {
-    const ENTRY: usize;
-}
-
-unsafe impl Service for RedModParameters {
-    const ENTRY: usize = REDMOD_ENTRY;
-}
-
-unsafe impl Service for ExpModParameters {
-    const ENTRY: usize = EXPMOD_ENTRY;
-}
-
-unsafe impl Service for ZpEcdsaVerifyParameters {
-    const ENTRY: usize = ZP_ECDSA_VERIFY_ENTRY;
-}
-
-unsafe impl Service for ZpEccMulFastParameters {
-    const ENTRY: usize = ZP_ECC_MUL_FAST_ENTRY;
-}
-
-unsafe impl Service for ZpEcPointIsOnCurveParameters {
-    const ENTRY: usize = ZP_EC_POINT_IS_ON_CURVE_ENTRY;
-}
-
-unsafe impl Service for ZpEcConvProjToAffineParameters {
-    const ENTRY: usize = ZP_EC_CONV_PROJ_TO_AFFINE_ENTRY;
-}
-
-/// Run the mandatory PUKCL ROM self-test.
-///
-/// This service resets PUKCC and clears its dedicated Crypto RAM. Interrupts
-/// remain masked for the synchronous call so another local context cannot use
-/// the globally shared accelerator concurrently.
-pub fn self_test() -> SelfTestResult {
-    cortex_m::interrupt::free(|_| self_test_inner())
-}
-
-fn self_test_inner() -> SelfTestResult {
-    let mut parameters = SelfTestParameters {
-        header: Header {
-            service: SELF_TEST_SERVICE,
-            subservice: 0,
-            option: 0,
-            specific: 0,
-            status: COMPUTATION_NOT_STARTED,
-            padding_0: 0,
-            padding_1: 0,
+/// Run ROM service `P` with the header option `option` and return its status.
+fn call<P: Service>(option: u16, params: P) -> PukclReturnCode {
+    let mut call = Call {
+        header: PukclHeader {
+            u1Service: P::SERVICE_NUM,
+            u2Option: option,
+            u2Status: PukclReturnCode::Severe(PukclReturnCodeSevere::ComputationNotStarted).into(),
+            ..Default::default()
         },
-        library_version: 0,
-        accelerator_version: 0,
-        checksum_1: 0,
-        checksum_2: 0,
-        step: 0,
-        padding: [0; 3],
+        params,
     };
-
-    type Entry = unsafe extern "C" fn(*mut SelfTestParameters);
-    // SAFETY: SELF_TEST_ENTRY is the fixed Thumb entry in the SAME5x PUKCL ROM
-    // jump table, and `SelfTestParameters` reproduces the vendor ABI layout.
-    let service: Entry = unsafe { core::mem::transmute(SELF_TEST_ENTRY) };
-    // SAFETY: the parameter block remains exclusively borrowed and resident in
-    // CPU SRAM for the synchronous duration of the ROM service.
-    unsafe { service(&mut parameters) };
-
-    SelfTestResult {
-        library_version: parameters.library_version,
-        accelerator_version: parameters.accelerator_version,
-        checksum_1: parameters.checksum_1,
-        checksum_2: parameters.checksum_2,
-        status: parameters.header.status,
+    type Entry<P> = unsafe extern "C" fn(*mut Call<P>);
+    // SAFETY: `Service` ties `P` to its ROM entry point, and `Call<P>` has the
+    // layout of `PukclParams` holding `P`. The service reads and writes only
+    // the block and Crypto RAM, and returns before this does.
+    unsafe {
+        let service: Entry<P> = core::mem::transmute(P::FUNCTION_ADDRESS);
+        service(&mut call);
     }
+    call.header.u2Status.into()
+}
+
+/// `Ok` for a `PUKCL_OK` status, otherwise the raw status as an error.
+fn check(status: PukclReturnCode) -> Result<(), Error> {
+    match status {
+        PukclReturnCode::Ok => Ok(()),
+        status => Err(hardware(status)),
+    }
+}
+
+fn hardware(status: PukclReturnCode) -> Error {
+    Error::Hardware(c_abi::PukclReturnCode::from(status).0)
+}
+
+/// Rerun the ROM self-test, which also resets PUKCC and clears Crypto RAM.
+fn self_test(pukcc: &Pukcc) -> Result<(), Error> {
+    pukcc.self_test().map_err(|_| Error::SelfTest)
 }
 
 /// Compute `base^exponent mod modulus` using the PUKCC ROM.
@@ -252,6 +84,7 @@ fn self_test_inner() -> SelfTestResult {
 /// left-padded to the exact modulus width. Crypto RAM is cleared afterwards,
 /// and `output` is zeroed on failure.
 pub fn modular_exponentiate(
+    pukcc: &Pukcc,
     base: &[u8],
     exponent: &[u8],
     modulus: &[u8],
@@ -265,7 +98,7 @@ pub fn modular_exponentiate(
     }
     cortex_m::interrupt::free(|_| {
         normalize_base(base, modulus, output);
-        let result = modular_exponentiate_inner(output, exponent, modulus);
+        let result = modular_exponentiate_inner(pukcc, output, exponent, modulus);
         if result.is_ok() {
             read_reversed(CRYPTO_RAM + aligned_len(modulus.len()) * 2 + 12, output);
         } else {
@@ -293,14 +126,12 @@ fn normalize_base(input: &[u8], modulus: &[u8], output: &mut [u8]) {
 }
 
 fn modular_exponentiate_inner(
+    pukcc: &Pukcc,
     reduced_base: &[u8],
     exponent: &[u8],
     modulus: &[u8],
 ) -> Result<(), Error> {
-    let self_test = self_test_inner();
-    if !self_test.passed() {
-        return Err(Error::Hardware(self_test.status));
-    }
+    self_test(pukcc)?;
 
     let len = aligned_len(modulus.len());
     let exponent_len = aligned_len(exponent.len().max(1));
@@ -319,20 +150,17 @@ fn modular_exponentiate_inner(
 
     write_reversed_padded(modulus_address, modulus, len - modulus.len() + 4);
 
-    let mut reduction = RedModParameters {
-        header: header(REDMOD_SERVICE, 0x0100),
-        modulus_base: near(modulus_address),
-        constant_base: near(constant),
-        modulus_len: len as u16,
-        result_base: near(value),
-        padding_0: 0,
-        padding_1: 0,
-        workspace_base: near(precomputed),
-    };
-    call(&mut reduction);
-    if reduction.header.status != 0 {
-        return Err(Error::Hardware(reduction.header.status));
-    }
+    check(call(
+        REDMOD_SETUP,
+        c_abi::RedMod {
+            nu1ModBase: near(modulus_address),
+            nu1CnsBase: near(constant),
+            u2ModLength: len as u16,
+            nu1RBase: near(value),
+            nu1XBase: near(precomputed),
+            ..Default::default()
+        },
+    ))?;
 
     write_reversed_padded(value, reduced_base, len - reduced_base.len() + 16);
     // ExpMod requires one zero word on the low-address/LSB side. The reported
@@ -340,25 +168,21 @@ fn modular_exponentiate_inner(
     zero(EXPONENT, 4);
     write_reversed(EXPONENT + 4, exponent);
     zero(EXPONENT + 4 + exponent.len(), exponent_len - exponent.len());
-    let mut exponentiation = ExpModParameters {
-        // FASTRSA | EXPINPUKCCRAM, window size 1.
-        header: header(EXPMOD_SERVICE, 0x0006),
-        value_base: near(value),
-        modulus_base: near(modulus_address),
-        constant_base: near(constant),
-        precomputed_base: near(precomputed),
-        exponent_base: EXPONENT as *const u8,
-        modulus_len: len as u16,
-        exponent_len: exponent_len as u16,
-        blinding: 0,
-        padding_0: 0,
-        padding_1: 0,
-    };
-    call(&mut exponentiation);
-    if exponentiation.header.status != 0 {
-        return Err(Error::Hardware(exponentiation.header.status));
-    }
-    Ok(())
+    check(call(
+        ExpModMode::Fast.get_mode_mask()
+            | ExpModWindowSize::One.get_windows_size_mask()
+            | EXPMOD_EXPONENT_IN_CRYPTO_RAM,
+        c_abi::ExpMod {
+            nu1XBase: near(value),
+            nu1ModBase: near(modulus_address),
+            nu1CnsBase: near(constant),
+            nu1PrecompBase: near(precomputed),
+            pfu1ExpBase: EXPONENT as u32,
+            u2ModLength: len as u16,
+            u2ExpLength: exponent_len as u16,
+            ..Default::default()
+        },
+    ))
 }
 
 /// Verify a raw P-256 ECDSA signature through the PUKCL ROM service.
@@ -366,14 +190,16 @@ fn modular_exponentiate_inner(
 /// `public_key` is the uncompressed `x || y` coordinate pair, while `digest`
 /// and `signature` are fixed-width big-endian `z` and `r || s` values.
 pub fn ecdsa_p256_verify(
+    pukcc: &Pukcc,
     public_key: &[u8; 64],
     digest: &[u8; 32],
     signature: &[u8; 64],
 ) -> Result<bool, Error> {
-    cortex_m::interrupt::free(|_| ecdsa_p256_verify_inner(public_key, digest, signature))
+    cortex_m::interrupt::free(|_| ecdsa_p256_verify_inner(pukcc, public_key, digest, signature))
 }
 
 fn ecdsa_p256_verify_inner(
+    pukcc: &Pukcc,
     public_key: &[u8; 64],
     digest: &[u8; 32],
     signature: &[u8; 64],
@@ -407,29 +233,23 @@ fn ecdsa_p256_verify_inner(
     const GY: [u8; LEN] =
         hex32(b"4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
 
-    let self_test = self_test_inner();
-    if !self_test.passed() {
-        return Err(Error::Hardware(self_test.status));
-    }
+    self_test(pukcc)?;
 
     write_reversed_padded(MODULUS, &P, 4);
     zero(CONSTANT, LEN + 12);
     zero(REDUCTION_R, 68);
     zero(REDUCTION_X, 2 * LEN + 8);
-    let mut reduction = RedModParameters {
-        header: header(REDMOD_SERVICE, 0x0100),
-        modulus_base: near(MODULUS),
-        constant_base: near(CONSTANT),
-        modulus_len: LEN as u16,
-        result_base: near(REDUCTION_R),
-        padding_0: 0,
-        padding_1: 0,
-        workspace_base: near(REDUCTION_X),
-    };
-    call(&mut reduction);
-    if reduction.header.status != 0 {
-        return Err(Error::Hardware(reduction.header.status));
-    }
+    check(call(
+        REDMOD_SETUP,
+        c_abi::RedMod {
+            nu1ModBase: near(MODULUS),
+            nu1CnsBase: near(CONSTANT),
+            u2ModLength: LEN as u16,
+            nu1RBase: near(REDUCTION_R),
+            nu1XBase: near(REDUCTION_X),
+            ..Default::default()
+        },
+    ))?;
 
     // RedMod used this area as scratch: clear all of it.
     write_reversed_padded(ORDER, &N, 12);
@@ -447,26 +267,27 @@ fn ecdsa_p256_verify_inner(
     write_reversed_padded(CURVE_A, &A, 4);
     zero(WORKSPACE, 8 * LEN + 44);
 
-    let mut verification = ZpEcdsaVerifyParameters {
-        header: header(ZP_ECDSA_VERIFY_SERVICE, 0),
-        point_a_base: near(POINT_A),
-        order_base: near(ORDER),
-        modulus_base: near(MODULUS),
-        constant_base: near(CONSTANT),
-        public_key_base: near(PUBLIC_KEY),
-        signature_base: near(SIGNATURE),
-        curve_a_base: near(CURVE_A),
-        hash_base: near(HASH),
-        workspace_base: near(WORKSPACE),
-        modulus_len: LEN as u16,
-        scalar_len: LEN as u16,
-        padding: 0,
-    };
-    call(&mut verification);
-    match verification.header.status {
-        0 => Ok(true),
-        WRONG_SIGNATURE => Ok(false),
-        status => Err(Error::Hardware(status)),
+    let status = call(
+        0,
+        c_abi::ZpEcDsaVerifyFast {
+            nu1PointABase: near(POINT_A),
+            nu1OrderPointBase: near(ORDER),
+            nu1ModBase: near(MODULUS),
+            nu1CnsBase: near(CONSTANT),
+            nu1PointPublicKeyGen: near(PUBLIC_KEY),
+            nu1PointSignature: near(SIGNATURE),
+            nu1ABase: near(CURVE_A),
+            nu1HashBase: near(HASH),
+            nu1Workspace: near(WORKSPACE),
+            u2ModLength: LEN as u16,
+            u2ScalarLength: LEN as u16,
+            ..Default::default()
+        },
+    );
+    match status {
+        PukclReturnCode::Ok => Ok(true),
+        PukclReturnCode::Warning(PukclReturnCodeWarning::WrongSignature) => Ok(false),
+        status => Err(hardware(status)),
     }
 }
 
@@ -479,12 +300,13 @@ fn ecdsa_p256_verify_inner(
 /// The ROM provides only the unprotected `ZpEccMulFast`: its timing and
 /// power follow the scalar's bits.
 pub fn p256_scalar_mult(
+    pukcc: &Pukcc,
     scalar: &[u8; 32],
     point_sec1: &[u8; 65],
     output_sec1: &mut [u8; 65],
 ) -> Result<(), Error> {
     let result = cortex_m::interrupt::free(|_| {
-        p256_scalar_mult_inner(scalar, point_sec1, output_sec1, true)
+        p256_scalar_mult_inner(pukcc, scalar, point_sec1, output_sec1, true)
     });
     if result.is_err() {
         output_sec1.fill(0);
@@ -495,12 +317,13 @@ pub fn p256_scalar_mult(
 /// [`p256_scalar_mult`] from a point known to be on the curve, such as the
 /// generator.
 pub(crate) fn p256_scalar_mult_trusted(
+    pukcc: &Pukcc,
     scalar: &[u8; 32],
     point_sec1: &[u8; 65],
     output_sec1: &mut [u8; 65],
 ) -> Result<(), Error> {
     let result = cortex_m::interrupt::free(|_| {
-        p256_scalar_mult_inner(scalar, point_sec1, output_sec1, false)
+        p256_scalar_mult_inner(pukcc, scalar, point_sec1, output_sec1, false)
     });
     if result.is_err() {
         output_sec1.fill(0);
@@ -509,6 +332,7 @@ pub(crate) fn p256_scalar_mult_trusted(
 }
 
 fn p256_scalar_mult_inner(
+    pukcc: &Pukcc,
     scalar: &[u8; 32],
     point_sec1: &[u8; 65],
     output_sec1: &mut [u8; 65],
@@ -539,29 +363,23 @@ fn p256_scalar_mult_inner(
     }
 
     let result = (|| {
-        let self_test = self_test_inner();
-        if !self_test.passed() {
-            return Err(Error::Hardware(self_test.status));
-        }
+        self_test(pukcc)?;
 
         write_reversed_padded(MODULUS, &P, 4);
         zero(CONSTANT, LEN + 12);
         zero(POINT, 68);
         zero(WORKSPACE, 2 * LEN + 8);
-        let mut reduction = RedModParameters {
-            header: header(REDMOD_SERVICE, 0x0100),
-            modulus_base: near(MODULUS),
-            constant_base: near(CONSTANT),
-            modulus_len: LEN as u16,
-            result_base: near(POINT),
-            padding_0: 0,
-            padding_1: 0,
-            workspace_base: near(WORKSPACE),
-        };
-        call(&mut reduction);
-        if reduction.header.status != 0 {
-            return Err(Error::Hardware(reduction.header.status));
-        }
+        check(call(
+            REDMOD_SETUP,
+            c_abi::RedMod {
+                nu1ModBase: near(MODULUS),
+                nu1CnsBase: near(CONSTANT),
+                u2ModLength: LEN as u16,
+                nu1RBase: near(POINT),
+                nu1XBase: near(WORKSPACE),
+                ..Default::default()
+            },
+        ))?;
 
         write_reversed_padded(POINT, &point_sec1[1..33], 4);
         write_reversed_padded(POINT_Y, &point_sec1[33..], 4);
@@ -573,55 +391,53 @@ fn p256_scalar_mult_inner(
         zero(WORKSPACE, CRYPTO_RAM_END - WORKSPACE);
 
         if check_point {
-            let mut check = ZpEcPointIsOnCurveParameters {
-                header: header(ZP_EC_POINT_IS_ON_CURVE_SERVICE, 0),
-                modulus_base: near(MODULUS),
-                constant_base: near(CONSTANT),
-                modulus_len: LEN as u16,
-                curve_a_base: near(CURVE_A),
-                curve_b_base: near(CURVE_B),
-                point_base: near(POINT),
-                workspace_base: near(WORKSPACE),
-                padding_0: 0,
-                padding_1: 0,
-            };
-            call(&mut check);
-            match check.header.status {
-                0 => {}
-                POINT_IS_NOT_ON_CURVE => return Err(Error::InvalidOperand),
-                status => return Err(Error::Hardware(status)),
+            let status = call(
+                0,
+                c_abi::ZpEcPointIsOnCurve {
+                    nu1ModBase: near(MODULUS),
+                    nu1CnsBase: near(CONSTANT),
+                    u2ModLength: LEN as u16,
+                    nu1AParam: near(CURVE_A),
+                    nu1BParam: near(CURVE_B),
+                    nu1PointBase: near(POINT),
+                    nu1Workspace: near(WORKSPACE),
+                    ..Default::default()
+                },
+            );
+            match status {
+                PukclReturnCode::Ok => {}
+                PukclReturnCode::Warning(PukclReturnCodeWarning::PointIsNotOnCurve) => {
+                    return Err(Error::InvalidOperand);
+                }
+                status => return Err(hardware(status)),
             }
         }
 
-        let mut multiply = ZpEccMulFastParameters {
-            header: header(ZP_ECC_MUL_FAST_SERVICE, 0),
-            point_base: near(POINT),
-            modulus_base: near(MODULUS),
-            constant_base: near(CONSTANT),
-            scalar_base: near(SCALAR),
-            curve_a_base: near(CURVE_A),
-            workspace_base: near(WORKSPACE),
-            modulus_len: LEN as u16,
-            scalar_len: LEN as u16,
-        };
-        call(&mut multiply);
-        if multiply.header.status != 0 {
-            return Err(Error::Hardware(multiply.header.status));
-        }
+        check(call(
+            0,
+            c_abi::ZpEccMulFast {
+                nu1PointBase: near(POINT),
+                nu1ModBase: near(MODULUS),
+                nu1CnsBase: near(CONSTANT),
+                nu1KBase: near(SCALAR),
+                nu1ABase: near(CURVE_A),
+                nu1Workspace: near(WORKSPACE),
+                u2ModLength: LEN as u16,
+                u2KLength: LEN as u16,
+            },
+        ))?;
 
-        let mut affine = ZpEcConvProjToAffineParameters {
-            header: header(ZP_EC_CONV_PROJ_TO_AFFINE_SERVICE, 0),
-            modulus_base: near(MODULUS),
-            constant_base: near(CONSTANT),
-            modulus_len: LEN as u16,
-            point_base: near(POINT),
-            padding: 0,
-            workspace_base: near(WORKSPACE),
-        };
-        call(&mut affine);
-        if affine.header.status != 0 {
-            return Err(Error::Hardware(affine.header.status));
-        }
+        check(call(
+            0,
+            c_abi::ZpEcConvProjToAffine {
+                nu1ModBase: near(MODULUS),
+                nu1CnsBase: near(CONSTANT),
+                u2ModLength: LEN as u16,
+                nu1PointABase: near(POINT),
+                nu1Workspace: near(WORKSPACE),
+                ..Default::default()
+            },
+        ))?;
 
         output_sec1[0] = 4;
         read_reversed(POINT, &mut output_sec1[1..33]);
@@ -685,18 +501,6 @@ fn scalar_in_range(value: &[u8], order: &[u8; 32]) -> bool {
     bool::from(nonzero & below)
 }
 
-fn header(service: u8, option: u16) -> Header {
-    Header {
-        service,
-        subservice: 0,
-        option,
-        specific: 0,
-        status: COMPUTATION_NOT_STARTED,
-        padding_0: 0,
-        padding_1: 0,
-    }
-}
-
 fn near(address: usize) -> u16 {
     address as u16
 }
@@ -750,12 +554,4 @@ fn zero(address: usize, len: usize) {
     for offset in 0..len {
         unsafe { ((address + offset) as *mut u8).write_volatile(0) };
     }
-}
-
-fn call<T: Service>(parameters: &mut T) {
-    type Entry<T> = unsafe extern "C" fn(*mut T);
-    // SAFETY: `Service` ties `T::ENTRY` to a ROM service taking `T`. The
-    // service reads and writes only `parameters` and Crypto RAM.
-    let service: Entry<T> = unsafe { core::mem::transmute_copy(&T::ENTRY) };
-    unsafe { service(parameters) };
 }

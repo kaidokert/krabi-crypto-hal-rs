@@ -6,6 +6,7 @@
 //! running state is eight words of plain data and any number of hashes can be
 //! in progress at once.
 
+use atsamd_hal::icm::{HashArea, RegionControl, Regions, icm_algorithm};
 use atsamd_hal::pac::Icm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{Ordering, compiler_fence};
@@ -18,14 +19,8 @@ const BLOCK: usize = 64;
 /// Blocks handed to the ICM per region pass, bounded by the stack copy.
 const BATCH: usize = 4;
 const SPIN_LIMIT: usize = 1_000_000;
-// Region descriptor RCFG: end of the descriptor list, SHA-256, and the status
-// flags the poll reads (hash completed, bus error) left raised; the others are
-// suppressed. These bits gate ISR flags, not the NVIC line, which IER controls.
-const RCFG_EOM: u32 = 1 << 2;
-const RCFG_OTHER_FLAGS_OFF: u32 = (1 << 5) | (1 << 7) | (1 << 8) | (1 << 9);
-const RCFG_SHA256: u32 = 1 << 12;
-const ISR_RHC0: u32 = 1 << 0;
-const ISR_RBE0: u32 = 1 << 8;
+/// Region 0's bit in each of ISR's four-bit, one-per-region flag fields.
+const REGION_0: u8 = 1 << 0;
 
 /// The longest message whose bit length SHA-256 can encode.
 const MAX_LENGTH: u64 = u64::MAX / 8;
@@ -158,24 +153,37 @@ impl Same5xIcm {
         // SAFETY: `&mut self` owns the singleton ICM, the only user of
         // `DMA_AREA`, and the ICM is stopped: `new` and every earlier pass end
         // in `stop`, and a failed `stop` poisons `self`.
-        let dma = unsafe { &mut *DMA_AREA.0.get() };
-        dma.blocks.0[..data.len()].copy_from_slice(data);
-        dma.descriptor = Descriptor {
-            address: dma.blocks.0.as_ptr() as u32,
-            config: RCFG_EOM | RCFG_OTHER_FLAGS_OFF | RCFG_SHA256,
-            control: (data.len() / BLOCK - 1) as u32,
-            next: 0,
+        let DmaArea {
+            regions,
+            blocks,
+            hash,
+        } = unsafe { &mut *DMA_AREA.0.get() };
+        blocks.0[..data.len()].copy_from_slice(data);
+        let region = &mut regions.region0;
+        region.raddr.set_region_address(blocks.0.as_ptr());
+        region.rctrl = RegionControl {
+            trsize: (data.len() / BLOCK - 1) as u16,
         };
-        dma.hash.0 = [0; 8];
+        // The default suppresses every region flag. Raise only the two the
+        // poll reads; these gate ISR flags, not the NVIC line, which IER
+        // controls. End the list here.
+        region.rcfg.reset_region_configuration_to_default();
+        region.rcfg.set_rhien(false);
+        region.rcfg.set_beien(false);
+        region.rcfg.set_eom(true);
+        region.rcfg.set_algo(icm_algorithm::Sha256);
+        hash.region0 = [0; 8];
 
         icm.cfg().write(|w| w.uihash().set_bit().ualgo().sha256());
         for (index, word) in chain.iter().enumerate() {
-            icm.uihval(index).write(|w| unsafe { w.bits(*word) });
+            icm.uihval(index).write(|w| unsafe { w.val().bits(*word) });
         }
+        // DSCR and HASH hold the 64- and 128-byte-aligned addresses
+        // without their low bits.
         icm.dscr()
-            .write(|w| unsafe { w.bits(&dma.descriptor as *const Descriptor as u32) });
+            .write(|w| unsafe { w.dasa().bits(regions as *const Regions as u32 >> 6) });
         icm.hash()
-            .write(|w| unsafe { w.bits(&mut dma.hash as *mut HashArea as u32) });
+            .write(|w| unsafe { w.hasa().bits(hash as *const HashArea as u32 >> 7) });
         // Clear-on-read: discard anything a previous pass left.
         let _ = icm.isr().read();
 
@@ -184,27 +192,30 @@ impl Same5xIcm {
         compiler_fence(Ordering::Release);
         dsb();
         icm.ctrl().write(|w| w.enable().set_bit());
-        let mut status = 0;
+        // ISR clears on read, so keep every flag seen across polls.
+        let (mut completed, mut bus_error) = (0, 0);
         let finished = spin(|| {
-            status |= icm.isr().read().bits();
-            status & (ISR_RHC0 | ISR_RBE0) != 0
+            let isr = icm.isr().read();
+            completed |= isr.rhc().bits();
+            bus_error |= isr.rbe().bits();
+            (completed | bus_error) & REGION_0 != 0
         });
         let stopped = self.stop();
         compiler_fence(Ordering::Acquire);
         // Volatile, so the compiler does not assume the ICM left the hash area
         // unchanged. The words are used only if the ICM stopped.
-        let words = Zeroizing::new(unsafe { core::ptr::read_volatile(&dma.hash.0) });
+        let words = Zeroizing::new(unsafe { core::ptr::read_volatile(&hash.region0) });
         // A stalled ICM may still access `DMA_AREA`, but it is static and never
         // read again once poisoned, so wiping it is safe either way.
-        dma.blocks.zeroize();
-        dma.hash.zeroize();
+        blocks.zeroize();
+        hash.region0.zeroize();
         compiler_fence(Ordering::SeqCst);
         if let Err(error) = stopped {
             self.poisoned = true;
             return Err(error);
         }
 
-        if !finished || status & ISR_RBE0 != 0 {
+        if !finished || bus_error & REGION_0 != 0 {
             return Err(ErrorKind::Backend);
         }
         *chain = *words;
@@ -318,7 +329,7 @@ impl Drop for Sha256State {
 /// over the bus. Static, so a stalled ICM can never reach a freed stack frame.
 #[repr(C)]
 struct DmaArea {
-    descriptor: Descriptor,
+    regions: Regions,
     blocks: Blocks,
     hash: HashArea,
 }
@@ -330,32 +341,10 @@ struct StaticDmaArea(UnsafeCell<DmaArea>);
 unsafe impl Sync for StaticDmaArea {}
 
 static DMA_AREA: StaticDmaArea = StaticDmaArea(UnsafeCell::new(DmaArea {
-    descriptor: Descriptor {
-        address: 0,
-        config: 0,
-        control: 0,
-        next: 0,
-    },
+    regions: Regions::default(),
     blocks: Blocks([0; BLOCK * BATCH]),
-    hash: HashArea([0; 8]),
+    hash: HashArea::default(),
 }));
-
-#[repr(C, align(64))]
-struct Descriptor {
-    address: u32,
-    config: u32,
-    control: u32,
-    next: u32,
-}
-
-#[repr(C, align(128))]
-struct HashArea([u32; 8]);
-
-impl Zeroize for HashArea {
-    fn zeroize(&mut self) {
-        self.0.zeroize();
-    }
-}
 
 #[repr(C, align(64))]
 struct Blocks([u8; BLOCK * BATCH]);

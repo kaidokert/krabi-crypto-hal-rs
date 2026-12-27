@@ -2,6 +2,7 @@
 //! and key-exchange traits.
 
 use atsamd_hal::pac::Mclk;
+use atsamd_hal::pukcc::Pukcc;
 use krabi_crypto_hal::alg::{EcdsaP256, P256, PublicExp};
 use krabi_crypto_hal::{
     ErrorKind, ErrorType, KeyExchange, KxParams, ModExp, Secret, Verify, VerifyError,
@@ -33,17 +34,14 @@ const P256_BASE: [u8; 65] = hex_literal::hex!(
 /// The PAC exposes no peripheral token for PUKCC, so construct at most one
 /// instance per device.
 pub struct Same5xPukcc {
-    _private: (),
+    pub(crate) hw: Pukcc,
 }
 
 impl Same5xPukcc {
     /// Enables the PUKCC clock and runs the ROM self-test.
     pub fn new(mclk: &mut Mclk) -> Result<Self, ErrorKind> {
-        mclk.ahbmask().modify(|_, w| w.pukcc_().set_bit());
-        if !pukcc::self_test().passed() {
-            return Err(ErrorKind::Backend);
-        }
-        Ok(Self { _private: () })
+        let hw = Pukcc::enable(mclk).map_err(|_| ErrorKind::Backend)?;
+        Ok(Self { hw })
     }
 
     /// Derive the public point `x || y` of a P-256 scalar. A scalar outside
@@ -58,7 +56,7 @@ impl Same5xPukcc {
             return Err(ErrorKind::InvalidInput);
         }
         let mut point = [0; 65];
-        pukcc::p256_scalar_mult_trusted(scalar, &P256_BASE, &mut point)
+        pukcc::p256_scalar_mult_trusted(&self.hw, scalar, &P256_BASE, &mut point)
             .map_err(|_| ErrorKind::Backend)?;
         public.copy_from_slice(&point[1..]);
         Ok(())
@@ -96,10 +94,10 @@ impl ModExp<PublicExp> for Same5xPukcc {
             out[width - 1] = 1;
             return Ok(());
         }
-        if let Err(error) = pukcc::modular_exponentiate(base, exponent, modulus, out) {
+        if let Err(error) = pukcc::modular_exponentiate(&self.hw, base, exponent, modulus, out) {
             out.fill(0);
             return Err(match error {
-                pukcc::Error::Hardware(_) => ErrorKind::Backend,
+                pukcc::Error::Hardware(_) | pukcc::Error::SelfTest => ErrorKind::Backend,
                 _ => ErrorKind::Length,
             });
         }
@@ -127,10 +125,12 @@ impl Verify<EcdsaP256> for Same5xPukcc {
         public_key: &[u8; 64],
         signature: &[u8; 64],
     ) -> Result<(), VerifyError<ErrorKind>> {
-        if !pukcc::p256::p256_point_valid(public_key).map_err(|_| ErrorKind::Backend)? {
+        if !pukcc::p256::p256_point_valid(&self.hw, public_key).map_err(|_| ErrorKind::Backend)? {
             return Err(VerifyError::Invalid);
         }
-        if pukcc::ecdsa_p256_verify(public_key, input, signature).map_err(|_| ErrorKind::Backend)? {
+        if pukcc::ecdsa_p256_verify(&self.hw, public_key, input, signature)
+            .map_err(|_| ErrorKind::Backend)?
+        {
             Ok(())
         } else {
             Err(VerifyError::Invalid)
@@ -171,12 +171,12 @@ impl KeyExchange<P256> for Same5xPukcc {
         let mut point = Zeroizing::new([0; 65]);
         // The multiplication checks the peer's coordinates and curve
         // membership before it uses the scalar.
-        pukcc::p256_scalar_mult(&secret.as_inner().0, &sec1, &mut point).map_err(|error| {
-            match error {
+        pukcc::p256_scalar_mult(&self.hw, &secret.as_inner().0, &sec1, &mut point).map_err(
+            |error| match error {
                 pukcc::Error::InvalidOperand => ErrorKind::InvalidInput,
                 _ => ErrorKind::Backend,
-            }
-        })?;
+            },
+        )?;
         if bool::from(point[1..33].ct_eq(&[0; 32])) {
             return Err(ErrorKind::InvalidInput);
         }
