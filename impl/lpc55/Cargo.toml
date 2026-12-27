@@ -1,0 +1,19 @@
+[package]
+name = "krabi-crypto-hal-lpc55"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "Apache-2.0"
+description = "NXP LPC55S6x hardware cryptography adapter for krabi-crypto-hal."
+
+# Standalone: targets LPC55S6x (Arm Cortex-M33) via lpc55-pac.
+[workspace]
+
+[dependencies]
+krabi-crypto-hal = { path = "../../krabi-crypto-hal" }
+subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1.8", default-features = false }
+
+[target.'cfg(target_arch = "arm")'.dependencies]
+lpc55-pac = "0.5"
