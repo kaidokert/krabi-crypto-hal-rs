@@ -278,3 +278,34 @@ jobs:
         run: cargo doc --manifest-path "$MANIFEST" --target thumbv8m.main-none-eabihf --no-deps
       - run: cargo clippy --manifest-path "$MANIFEST" --tests -- -D warnings
       - run: cargo test --manifest-path "$MANIFEST" -- --nocapture
+
+  sam-adapter:
+    name: impl/sam [${{ matrix.chip }}]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        chip:
+          - samd51j
+          - same51j
+          - same54p
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      MANIFEST: impl/sam/Cargo.toml
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: impl/sam
+          key: sam-${{ matrix.chip }}
+      - run: cargo fmt --manifest-path "$MANIFEST" -- --check
+      - run: cargo clippy --manifest-path "$MANIFEST" --target thumbv7em-none-eabihf --features "${{ matrix.chip }},aes,hash,pukcc,sign" -- -D warnings
+      - env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --manifest-path "$MANIFEST" --target thumbv7em-none-eabihf --features "${{ matrix.chip }},aes,hash,pukcc,sign" --no-deps
