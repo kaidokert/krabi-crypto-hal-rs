@@ -18,7 +18,9 @@ zeroize = { version = "1.8", default-features = false }
 
 [target.'cfg(target_arch = "arm")'.dependencies]
 cortex-m = "0.7"
+bitfield = "0.13.2"
 psoc-pac-pse8x4 = { version = "0.1.0", default-features = false, features = ["crypto"] }
 
 [dev-dependencies]
+bitfield = "0.13.2"
 aes = { version = "0.9", default-features = false }

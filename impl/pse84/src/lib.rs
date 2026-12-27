@@ -4,12 +4,15 @@
 //! and placing the `.pse84_crypto_dma` section in DMA-accessible SRAM. Once
 //! those are configured, claim [`Pse84Crypto`]. This crate serializes `CRYPTO`,
 //! bounds hardware waits, resets the engine on failure, and clears its register
-//! file after each operation.
+//! file after each operation. A TRNG failure disables hardware operations
+//! across claims until [`Pse84Crypto::recover_after_board_reset`].
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
 mod hal;
+#[cfg(any(target_arch = "arm", test))]
+mod instruction;
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use subtle::ConstantTimeEq;
@@ -20,8 +23,7 @@ mod raw;
 
 /// Exclusive lifetime token for the E84 `CRYPTO` peripheral.
 pub struct Pse84Crypto {
-    entropy_seen: AtomicBool,
-    previous_entropy: AtomicU32,
+    _private: (),
 }
 
 /// HAL access sharing the owner's serialized engine with its RNG.
@@ -34,9 +36,14 @@ pub struct Aes128GcmKey(Zeroizing<[u8; 16]>);
 
 impl ZeroizeOnDrop for Aes128GcmKey {}
 
+/// Opaque AES-128 block key, zeroized on drop.
+pub struct Aes128BlockKey(Zeroizing<[u8; 16]>);
+
+impl ZeroizeOnDrop for Aes128BlockKey {}
+
 /// Fallible true-random generator borrowing the exclusive `CRYPTO` token.
 pub struct Pse84Rng<'a> {
-    owner: &'a Pse84Crypto,
+    _owner: &'a Pse84Crypto,
 }
 
 /// Decoded adapter and `CRYPTO` peripheral failures.
@@ -54,8 +61,10 @@ pub enum Pse84CryptoError {
     EntropyHealth,
     /// Input or output length is outside the supported range.
     InvalidLength,
-    /// AES-GCM authentication tag verification failed.
-    Authentication,
+    /// Authenticated decryption failed, regardless of the underlying cause.
+    OpenFailed,
+    /// A TRNG failure disabled the peripheral until trusted board recovery.
+    Poisoned,
 }
 
 impl core::fmt::Display for Pse84CryptoError {
@@ -68,6 +77,11 @@ impl core::error::Error for Pse84CryptoError {}
 
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
+// The entropy stream belongs to the device, across token lifetimes.
+// Access under BUSY, or exclusively during board recovery.
+static POISONED: AtomicBool = AtomicBool::new(false);
+static ENTROPY_SEEN: AtomicBool = AtomicBool::new(false);
+static PREVIOUS_ENTROPY: AtomicU32 = AtomicU32::new(0);
 static LAST_ERROR: AtomicU8 = AtomicU8::new(0);
 
 type SecretBlock = Zeroizing<[u8; 16]>;
@@ -81,15 +95,27 @@ impl Pse84Crypto {
     /// No firmware, interrupt handler, ROM service, or other core may access
     /// `CRYPTO` for the returned token's lifetime.
     pub unsafe fn claim_after_board_init() -> Result<Self, Pse84CryptoError> {
-        BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        CLAIMED
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .map_err(|_| Pse84CryptoError::Busy)?;
-        let claimed = CLAIMED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed);
-        BUSY.store(false, Ordering::Release);
-        claimed.map_err(|_| Pse84CryptoError::Busy)?;
-        Ok(Self {
-            entropy_seen: AtomicBool::new(false),
-            previous_entropy: AtomicU32::new(0),
-        })
+        Ok(Self { _private: () })
+    }
+
+    /// Clear the latched TRNG fault and continuous-test history.
+    ///
+    /// # Safety
+    ///
+    /// Board code must have reset CRYPTO and the TRNG, stopped all DMA,
+    /// and excluded other cores and interrupt handlers from the peripheral.
+    pub unsafe fn recover_after_board_reset() -> Result<(), Pse84CryptoError> {
+        CLAIMED
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| Pse84CryptoError::Busy)?;
+        PREVIOUS_ENTROPY.store(0, Ordering::Relaxed);
+        ENTROPY_SEEN.store(false, Ordering::Relaxed);
+        POISONED.store(false, Ordering::Relaxed);
+        CLAIMED.store(false, Ordering::Release);
+        Ok(())
     }
 
     /// Borrows the HAL machine tied to this peripheral ownership period.
@@ -99,25 +125,17 @@ impl Pse84Crypto {
 
     /// Borrows the TRNG tied to this peripheral ownership period.
     pub fn rng(&self) -> Pse84Rng<'_> {
-        Pse84Rng { owner: self }
+        Pse84Rng { _owner: self }
     }
 }
 
 impl Drop for Pse84Crypto {
     fn drop(&mut self) {
-        // Stop new callers first. If an operation holds BUSY, its finish path
-        // resets the engine; otherwise token destruction resets it here.
+        // Every machine and RNG borrows this token. Exclusive access to it
+        // rules out live operations. Keep replacement claims out through reset.
+        #[cfg(target_arch = "arm")]
+        raw::force_reset();
         CLAIMED.store(false, Ordering::Release);
-        self.previous_entropy.store(0, Ordering::Release);
-        self.entropy_seen.store(false, Ordering::Release);
-        if BUSY
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            #[cfg(target_arch = "arm")]
-            raw::force_reset();
-            BUSY.store(false, Ordering::Release);
-        }
     }
 }
 
@@ -125,7 +143,7 @@ impl rand_core::TryRng for Pse84Rng<'_> {
     type Error = Pse84CryptoError;
 
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        with_engine(|engine| self.accept_entropy(engine.random_word()?))
+        with_engine(Diagnostic::Rng, |engine| engine.random_word())
     }
 
     fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
@@ -138,10 +156,9 @@ impl rand_core::TryRng for Pse84Rng<'_> {
         if destination.is_empty() {
             return Ok(());
         }
-        with_engine(|engine| {
+        with_engine(Diagnostic::Rng, |engine| {
             for chunk in destination.chunks_mut(4) {
-                let word =
-                    Zeroizing::new(self.accept_entropy(engine.random_word()?)?.to_le_bytes());
+                let word = Zeroizing::new(engine.random_word()?.to_le_bytes());
                 chunk.copy_from_slice(&word[..chunk.len()]);
             }
             Ok(())
@@ -150,15 +167,33 @@ impl rand_core::TryRng for Pse84Rng<'_> {
     }
 }
 
-impl Pse84Rng<'_> {
-    fn accept_entropy(&self, word: u32) -> Result<u32, Pse84CryptoError> {
-        let previous = self.owner.previous_entropy.swap(word, Ordering::AcqRel);
-        if self.owner.entropy_seen.swap(true, Ordering::AcqRel) && previous == word {
-            Err(Pse84CryptoError::EntropyHealth)
-        } else {
-            Ok(word)
+// Check every generated word including discarded startup samples. Also
+// compare the released word to the last output across restarts of the TRNG.
+#[cfg(any(target_arch = "arm", test))]
+fn checked_word(
+    warmup: bool,
+    mut generate: impl FnMut() -> Result<u32, Pse84CryptoError>,
+) -> Result<u32, Pse84CryptoError> {
+    let last = ENTROPY_SEEN
+        .load(Ordering::Relaxed)
+        .then(|| PREVIOUS_ENTROPY.load(Ordering::Relaxed));
+    let mut previous = last;
+    if warmup {
+        for _ in 0..15 {
+            let word = generate()?;
+            if previous == Some(word) {
+                return Err(Pse84CryptoError::EntropyHealth);
+            }
+            previous = Some(word);
         }
     }
+    let word = generate()?;
+    if previous == Some(word) || last == Some(word) {
+        return Err(Pse84CryptoError::EntropyHealth);
+    }
+    PREVIOUS_ENTROPY.store(word, Ordering::Relaxed);
+    ENTROPY_SEEN.store(true, Ordering::Relaxed);
+    Ok(word)
 }
 
 impl rand_core::TryCryptoRng for Pse84Rng<'_> {}
@@ -178,7 +213,8 @@ fn diagnosed<T>(
 
 /// Global diagnostic for the last HAL crypto operation.
 ///
-/// Success clears it. Other callers may overwrite it, so prefer the operation's
+/// Every failed authenticated decryption reports [`Pse84CryptoError::OpenFailed`].
+/// Success (including an empty block request) clears it. Other callers may overwrite it, so prefer the operation's
 /// typed result. RNG and ownership management are independent.
 pub fn last_error() -> Option<Pse84CryptoError> {
     match LAST_ERROR.load(Ordering::Acquire) {
@@ -188,7 +224,8 @@ pub fn last_error() -> Option<Pse84CryptoError> {
         4 => Some(Pse84CryptoError::Hardware),
         5 => Some(Pse84CryptoError::EntropyHealth),
         6 => Some(Pse84CryptoError::InvalidLength),
-        7 => Some(Pse84CryptoError::Authentication),
+        7 => Some(Pse84CryptoError::OpenFailed),
+        8 => Some(Pse84CryptoError::Poisoned),
         _ => None,
     }
 }
@@ -201,7 +238,8 @@ fn record_error(error: Pse84CryptoError) {
         Pse84CryptoError::Hardware => 4,
         Pse84CryptoError::EntropyHealth => 5,
         Pse84CryptoError::InvalidLength => 6,
-        Pse84CryptoError::Authentication => 7,
+        Pse84CryptoError::OpenFailed => 7,
+        Pse84CryptoError::Poisoned => 8,
     };
     LAST_ERROR.store(code, Ordering::Release);
 }
@@ -219,35 +257,76 @@ trait Engine {
 }
 
 #[cfg(target_arch = "arm")]
+type Backend = raw::Hardware;
+#[cfg(not(target_arch = "arm"))]
+type Backend = HostUnavailable;
+
+#[derive(Clone, Copy)]
+enum Diagnostic {
+    Rng,
+    Open,
+    Hal,
+}
+
 fn with_engine<T>(
-    f: impl FnOnce(&mut raw::Hardware) -> Result<T, Pse84CryptoError>,
+    mode: Diagnostic,
+    f: impl FnOnce(&mut Backend) -> Result<T, Pse84CryptoError>,
 ) -> Result<T, Pse84CryptoError> {
-    if !CLAIMED.load(Ordering::Acquire) {
-        return Err(Pse84CryptoError::NotClaimed);
-    }
-    BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .map_err(|_| Pse84CryptoError::Busy)?;
-    if !CLAIMED.load(Ordering::Acquire) {
+    serialized(mode, || run_engine(f))
+}
+
+fn serialized<T>(
+    mode: Diagnostic,
+    f: impl FnOnce() -> Result<T, Pse84CryptoError>,
+) -> Result<T, Pse84CryptoError> {
+    let acquired = BUSY
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok();
+    let run = || {
+        if !acquired {
+            return Err(Pse84CryptoError::Busy);
+        }
+        if POISONED.load(Ordering::Relaxed) {
+            return Err(Pse84CryptoError::Poisoned);
+        }
+        f().inspect_err(|error| {
+            if matches!(mode, Diagnostic::Rng) || *error == Pse84CryptoError::EntropyHealth {
+                POISONED.store(true, Ordering::Relaxed);
+            }
+        })
+    };
+    // Publish diagnostics before another engine operation can start.
+    let result = match mode {
+        Diagnostic::Rng => run(),
+        Diagnostic::Open => diagnosed(|| run().map_err(|_| Pse84CryptoError::OpenFailed)),
+        Diagnostic::Hal => diagnosed(run),
+    };
+    if acquired {
         BUSY.store(false, Ordering::Release);
-        return Err(Pse84CryptoError::NotClaimed);
     }
-    let result = match raw::Hardware::start() {
+    result
+}
+
+#[cfg(target_arch = "arm")]
+fn run_engine<T>(
+    f: impl FnOnce(&mut Backend) -> Result<T, Pse84CryptoError>,
+) -> Result<T, Pse84CryptoError> {
+    match raw::Hardware::start() {
         Ok(mut hardware) => {
             let result = f(&mut hardware);
             let cleanup = hardware.finish();
             match (result, cleanup) {
+                (_, Err(Pse84CryptoError::EntropyHealth)) => Err(Pse84CryptoError::EntropyHealth),
                 (Err(error), _) | (Ok(_), Err(error)) => Err(error),
                 (Ok(value), Ok(())) => Ok(value),
             }
         }
         Err(error) => Err(error),
-    };
-    BUSY.store(false, Ordering::Release);
-    result
+    }
 }
 
 #[cfg(not(target_arch = "arm"))]
-fn with_engine<T>(
+fn run_engine<T>(
     _f: impl FnOnce(&mut HostUnavailable) -> Result<T, Pse84CryptoError>,
 ) -> Result<T, Pse84CryptoError> {
     Err(Pse84CryptoError::NotClaimed)
@@ -272,7 +351,7 @@ fn gcm_encrypt<E: Engine>(
 ) -> Result<[u8; 16], Pse84CryptoError> {
     let (h, tag_mask) = gcm_keys(engine, key, nonce)?;
     apply_ctr(engine, key, nonce, buffer)?;
-    Ok(xor(*tag_mask, ghash(*h, aad, buffer)?))
+    Ok(xor(*tag_mask, ghash(&h, aad, buffer)?))
 }
 
 fn gcm_decrypt<E: Engine>(
@@ -284,9 +363,9 @@ fn gcm_decrypt<E: Engine>(
     expected: &[u8; 16],
 ) -> Result<(), Pse84CryptoError> {
     let (h, tag_mask) = gcm_keys(engine, key, nonce)?;
-    let actual = Zeroizing::new(xor(*tag_mask, ghash(*h, aad, buffer)?));
+    let actual = Zeroizing::new(xor(*tag_mask, ghash(&h, aad, buffer)?));
     if !bool::from(actual.ct_eq(expected)) {
-        return Err(Pse84CryptoError::Authentication);
+        return Err(Pse84CryptoError::OpenFailed);
     }
     apply_ctr(engine, key, nonce, buffer)
 }
@@ -330,7 +409,7 @@ fn apply_ctr<E: Engine>(
     Ok(())
 }
 
-fn ghash(h: [u8; 16], aad: &[u8], text: &[u8]) -> Result<[u8; 16], Pse84CryptoError> {
+fn ghash(h: &[u8; 16], aad: &[u8], text: &[u8]) -> Result<[u8; 16], Pse84CryptoError> {
     let aad_bits = u64::try_from(aad.len())
         .ok()
         .and_then(|length| length.checked_mul(8))
@@ -348,7 +427,7 @@ fn ghash(h: [u8; 16], aad: &[u8], text: &[u8]) -> Result<[u8; 16], Pse84CryptoEr
     Ok(gf_mul(xor(y, lengths), h))
 }
 
-fn ghash_bytes(y: &mut [u8; 16], h: [u8; 16], bytes: &[u8]) {
+fn ghash_bytes(y: &mut [u8; 16], h: &[u8; 16], bytes: &[u8]) {
     for chunk in bytes.chunks(16) {
         let mut block = [0; 16];
         block[..chunk.len()].copy_from_slice(chunk);
@@ -356,9 +435,9 @@ fn ghash_bytes(y: &mut [u8; 16], h: [u8; 16], bytes: &[u8]) {
     }
 }
 
-fn gf_mul(x: [u8; 16], h: [u8; 16]) -> [u8; 16] {
+fn gf_mul(x: [u8; 16], h: &[u8; 16]) -> [u8; 16] {
     let x = u128::from_be_bytes(x);
-    let mut v = u128::from_be_bytes(h);
+    let mut v = u128::from_be_bytes(*h);
     let mut z = 0u128;
     for bit in 0..128 {
         z ^= v & 0u128.wrapping_sub((x >> (127 - bit)) & 1);
@@ -366,7 +445,10 @@ fn gf_mul(x: [u8; 16], h: [u8; 16]) -> [u8; 16] {
         v >>= 1;
         v ^= 0xe100_0000_0000_0000_0000_0000_0000_0000u128 & 0u128.wrapping_sub(low);
     }
-    z.to_be_bytes()
+    v.zeroize();
+    let product = z.to_be_bytes();
+    z.zeroize();
+    product
 }
 
 fn xor(mut left: [u8; 16], right: [u8; 16]) -> [u8; 16] {
@@ -471,21 +553,16 @@ mod tests {
                     &mut encrypted,
                     &altered
                 ),
-                Err(Pse84CryptoError::Authentication)
+                Err(Pse84CryptoError::OpenFailed)
             );
         }
     }
 
     #[test]
-    fn hal_aead_rejects_unclaimed_and_wipes_buffer() {
+    fn unavailable_engine_wipes_aead_outputs_and_masks_open_errors() {
         use krabi_crypto_hal::{Aead, AeadImportKey};
         let _guard = STATE_TEST_LOCK.lock().unwrap();
-        CLAIMED.store(false, Ordering::Release);
-        BUSY.store(false, Ordering::Release);
-        let owner = Pse84Crypto {
-            entropy_seen: AtomicBool::new(false),
-            previous_entropy: AtomicU32::new(0),
-        };
+        let owner = unsafe { Pse84Crypto::claim_after_board_init() }.unwrap();
         let mut machine = owner.machine();
         let key = machine.import_key(&[0; 16]).unwrap();
         let mut block = [0xa5; 16];
@@ -497,19 +574,18 @@ mod tests {
         assert_eq!(block, [0; 16]);
         assert_eq!(tag, [0; 16]);
         assert_eq!(last_error(), Some(Pse84CryptoError::NotClaimed));
-        core::mem::forget(owner);
+        block.fill(0xa5);
+        assert!(machine.open(&key, &[0; 12], b"", &mut block, &tag).is_err());
+        assert_eq!(block, [0; 16]);
+        assert_eq!(last_error(), Some(Pse84CryptoError::OpenFailed));
+        drop(owner);
     }
 
     #[test]
     fn unavailable_engine_wipes_all_hal_blocks_and_allows_empty() {
         use krabi_crypto_hal::{BlockCipherEnc, BlockImportKey};
         let _guard = STATE_TEST_LOCK.lock().unwrap();
-        CLAIMED.store(false, Ordering::Release);
-        BUSY.store(false, Ordering::Release);
-        let owner = Pse84Crypto {
-            entropy_seen: AtomicBool::new(false),
-            previous_entropy: AtomicU32::new(0),
-        };
+        let owner = unsafe { Pse84Crypto::claim_after_board_init() }.unwrap();
         let mut machine = owner.machine();
         let key = machine.import_block_key(&[0; 16]).unwrap();
         assert_eq!(machine.encrypt_blocks(&key, &mut []), Ok(()));
@@ -520,52 +596,110 @@ mod tests {
         );
         assert_eq!(blocks, [[0; 16]; 2]);
         assert_eq!(last_error(), Some(Pse84CryptoError::NotClaimed));
-        machine.import_block_key(&[0; 16]).unwrap();
+        machine.encrypt_blocks(&key, &mut []).unwrap();
         assert_eq!(last_error(), None);
-        core::mem::forget(owner);
+        drop(owner);
     }
 
     #[test]
-    fn token_drop_defers_to_an_active_operation() {
+    fn entropy_history_and_poison_survive_reclaim() {
         let _guard = STATE_TEST_LOCK.lock().unwrap();
-        CLAIMED.store(false, Ordering::Release);
-        BUSY.store(false, Ordering::Release);
-
         let token = unsafe { Pse84Crypto::claim_after_board_init() }.unwrap();
-        BUSY.store(true, Ordering::Release);
-        drop(token);
-        assert!(!CLAIMED.load(Ordering::Acquire));
-        assert!(BUSY.load(Ordering::Acquire));
         assert!(matches!(
             unsafe { Pse84Crypto::claim_after_board_init() },
             Err(Pse84CryptoError::Busy)
         ));
-
-        // Model the active operation's finish/release path.
-        BUSY.store(false, Ordering::Release);
-        let replacement = unsafe { Pse84Crypto::claim_after_board_init() }.unwrap();
-        drop(replacement);
-        assert!(!CLAIMED.load(Ordering::Acquire));
-        assert!(!BUSY.load(Ordering::Acquire));
+        assert_eq!(
+            unsafe { Pse84Crypto::recover_after_board_reset() },
+            Err(Pse84CryptoError::Busy)
+        );
+        assert_eq!(
+            serialized(Diagnostic::Rng, || checked_word(false, || Ok(42))),
+            Ok(42)
+        );
+        drop(token);
+        let token = unsafe { Pse84Crypto::claim_after_board_init() }.unwrap();
+        let mut words = (1..=15).chain([42]);
+        assert_eq!(
+            serialized(Diagnostic::Rng, || checked_word(true, || Ok(words
+                .next()
+                .unwrap()))),
+            Err(Pse84CryptoError::EntropyHealth)
+        );
+        drop(token);
+        let token = unsafe { Pse84Crypto::claim_after_board_init() }.unwrap();
+        let mut buf = [1; 5];
+        assert_eq!(
+            rand_core::TryRng::try_fill_bytes(&mut token.rng(), &mut buf),
+            Err(Pse84CryptoError::Poisoned)
+        );
+        assert_eq!(buf, [0; 5]);
+        drop(token);
+        unsafe { Pse84Crypto::recover_after_board_reset() }.unwrap();
+        assert_eq!(
+            serialized(Diagnostic::Rng, || checked_word(false, || Ok(42))),
+            Ok(42)
+        );
+        unsafe { Pse84Crypto::recover_after_board_reset() }.unwrap();
     }
 
     #[test]
-    fn entropy_continuous_test_spans_rng_instances() {
+    fn warmup_and_monitor_failures_latch_before_release() {
         let _guard = STATE_TEST_LOCK.lock().unwrap();
-        CLAIMED.store(false, Ordering::Release);
-        BUSY.store(false, Ordering::Release);
+        let mut words = [1, 2, 2].into_iter();
+        assert_eq!(
+            serialized(Diagnostic::Rng, || checked_word(true, || Ok(words
+                .next()
+                .unwrap()))),
+            Err(Pse84CryptoError::EntropyHealth)
+        );
+        for error in [Pse84CryptoError::EntropyHealth, Pse84CryptoError::Timeout] {
+            assert_eq!(
+                serialized(Diagnostic::Hal, || Ok(())),
+                Err(Pse84CryptoError::Poisoned)
+            );
+            unsafe { Pse84Crypto::recover_after_board_reset() }.unwrap();
+            assert_eq!(
+                serialized(Diagnostic::Rng, || checked_word(false, || Err(error))),
+                Err(error)
+            );
+        }
+        unsafe { Pse84Crypto::recover_after_board_reset() }.unwrap();
+    }
 
-        let token = unsafe { Pse84Crypto::claim_after_board_init() }.unwrap();
-        assert_eq!(token.rng().accept_entropy(0x1234_5678), Ok(0x1234_5678));
-        assert_eq!(
-            token.rng().accept_entropy(0x1234_5678),
-            Err(Pse84CryptoError::EntropyHealth)
-        );
-        assert_eq!(
-            token.rng().accept_entropy(0x1234_5678),
-            Err(Pse84CryptoError::EntropyHealth)
-        );
-        assert_eq!(token.rng().accept_entropy(0x8765_4321), Ok(0x8765_4321));
-        drop(token);
+    #[test]
+    fn contention_does_not_poison_the_owner() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap();
+        serialized(Diagnostic::Hal, || {
+            assert_eq!(
+                serialized(Diagnostic::Rng, || Ok(1)),
+                Err(Pse84CryptoError::Busy)
+            );
+            assert_eq!(
+                serialized(Diagnostic::Open, || Ok(())),
+                Err(Pse84CryptoError::OpenFailed)
+            );
+            assert_eq!(last_error(), Some(Pse84CryptoError::OpenFailed));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(last_error(), None);
+        assert_eq!(serialized(Diagnostic::Rng, || Ok(2)), Ok(2));
+    }
+
+    #[test]
+    fn open_does_not_disclose_failure_cause() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap();
+        for cause in [
+            Pse84CryptoError::OpenFailed,
+            Pse84CryptoError::Hardware,
+            Pse84CryptoError::Timeout,
+        ] {
+            assert_eq!(
+                serialized::<()>(Diagnostic::Open, || Err(cause)),
+                Err(Pse84CryptoError::OpenFailed)
+            );
+            assert_eq!(last_error(), Some(Pse84CryptoError::OpenFailed));
+        }
     }
 }

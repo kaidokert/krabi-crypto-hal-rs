@@ -10,6 +10,7 @@ impl ErrorType for Pse84Machine<'_> {
 impl krabi_crypto_hal::Error for Pse84CryptoError {
     fn kind(&self) -> ErrorKind {
         match self {
+            Self::Poisoned => ErrorKind::Poisoned,
             Self::Busy => ErrorKind::Busy,
             Self::NotClaimed => ErrorKind::NotReady,
             Self::InvalidLength => ErrorKind::Length,
@@ -37,16 +38,14 @@ impl Aead<Aes128Gcm> for Pse84Machine<'_> {
         buf: &mut [u8],
         tag: &mut [u8; 16],
     ) -> Result<(), Self::Error> {
-        diagnosed(|| {
-            let raw = &key.as_inner().0;
-            tag.zeroize();
-            with_engine(|hw| gcm_encrypt(hw, raw, nonce, aad, buf))
-                .map(|t| *tag = t)
-                .inspect_err(|_| {
-                    buf.zeroize();
-                    tag.zeroize();
-                })
-        })
+        let raw = &key.as_inner().0;
+        tag.zeroize();
+        with_engine(Diagnostic::Hal, |hw| gcm_encrypt(hw, raw, nonce, aad, buf))
+            .map(|t| *tag = t)
+            .inspect_err(|_| {
+                buf.zeroize();
+                tag.zeroize();
+            })
     }
 
     fn open(
@@ -57,22 +56,22 @@ impl Aead<Aes128Gcm> for Pse84Machine<'_> {
         buf: &mut [u8],
         tag: &[u8; 16],
     ) -> Result<(), AeadError> {
-        diagnosed(|| {
-            let raw = &key.as_inner().0;
-            with_engine(|hw| gcm_decrypt(hw, raw, nonce, aad, buf, tag))
-                .inspect_err(|_| buf.zeroize())
+        let raw = &key.as_inner().0;
+        with_engine(Diagnostic::Open, |hw| {
+            gcm_decrypt(hw, raw, nonce, aad, buf, tag)
         })
+        .inspect_err(|_| buf.zeroize())
         .map_err(|_| AeadError)
     }
 }
 
 impl BlockParams<Aes128> for Pse84Machine<'_> {
-    type Key = Zeroizing<[u8; 16]>;
+    type Key = Aes128BlockKey;
 }
 
 impl BlockImportKey<Aes128> for Pse84Machine<'_> {
     fn import_block_key(&mut self, raw: &[u8; 16]) -> Result<Key<Aes128, Self::Key>, Self::Error> {
-        diagnosed(|| Ok(Key::new(Zeroizing::new(*raw))))
+        diagnosed(|| Ok(Key::new(Aes128BlockKey(Zeroizing::new(*raw)))))
     }
 }
 
@@ -83,16 +82,14 @@ impl BlockCipherEnc<Aes128> for Pse84Machine<'_> {
         blocks: &mut [[u8; 16]],
     ) -> Result<(), Self::Error> {
         if blocks.is_empty() {
-            return Ok(());
+            return diagnosed(|| Ok(()));
         }
-        diagnosed(|| {
-            with_engine(|hw| {
-                for block in blocks.iter_mut() {
-                    *block = hw.encrypt_block(key.as_inner(), block)?;
-                }
-                Ok(())
-            })
-            .inspect_err(|_| blocks.as_flattened_mut().zeroize())
+        with_engine(Diagnostic::Hal, |hw| {
+            for block in blocks.iter_mut() {
+                *block = hw.encrypt_block(&key.as_inner().0, block)?;
+            }
+            Ok(())
         })
+        .inspect_err(|_| blocks.as_flattened_mut().zeroize())
     }
 }
