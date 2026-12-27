@@ -1,6 +1,8 @@
 //! `HASHCRYPT` adapter implementing SHA-256, HKDF-SHA256, AES-128 ECB, and
 //! AES-128-GCM via programmed I/O (no DMA).
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use krabi_crypto_hal::alg::{Aes128, Aes128Gcm, Sha256};
 use krabi_crypto_hal::{
     Aead, AeadError, AeadImportKey, AeadParams, BlockCipherEnc, BlockImportKey, BlockParams,
@@ -18,6 +20,10 @@ const MAX_SHA256_BYTES: u64 = u64::MAX / 8;
 /// NIST SP 800-38D maximum plaintext length: `(2^32 - 2) * 16` bytes.
 const MAX_GCM_BYTES: u64 = ((1u64 << 32) - 2) * 16;
 
+/// Monotonic per-instance adapter ID so hash states from a freed adapter never
+/// match sessions on a newly constructed one.
+static NEXT_ADAPTER_ID: AtomicU32 = AtomicU32::new(1);
+
 /// Imported AES-128-GCM key for [`Lpc55Hashcrypt`], zeroized on drop.
 pub struct Lpc55AesGcmKey(Zeroizing<[u8; 16]>);
 
@@ -28,14 +34,15 @@ pub struct Lpc55AesKey(Zeroizing<[u8; 16]>);
 
 impl ZeroizeOnDrop for Lpc55AesKey {}
 
-/// Running SHA-256 session bound to the single hardware context of
-/// [`Lpc55Hashcrypt`].
+/// Running SHA-256 session bound to the single hardware context of a specific
+/// [`Lpc55Hashcrypt`] instance.
 ///
 /// The LPC55S6x `HASHCRYPT` peripheral has no mid-hash state reload register,
-/// so starting a new hash or running an AES operation invalidates any
-/// unfinalized `Sha256State`; subsequent calls with that stale state return
-/// [`ErrorKind::InvalidInput`].
+/// so starting a new hash, running an AES operation, or reconstructing the
+/// adapter invalidates any unfinalized `Sha256State`; subsequent calls with
+/// that stale state return [`ErrorKind::InvalidInput`].
 pub struct Sha256State {
+    adapter_id: u32,
     session_id: u64,
     tail: [u8; SHA256_BLOCK],
     tail_len: u8,
@@ -62,11 +69,18 @@ impl Drop for Sha256State {
 /// The caller must enable the `HASHCRYPT` AHB clock (`SYSCON.AHBCLKCTRL2`) and
 /// release its peripheral reset (`SYSCON.PRESETCTRL2`) before constructing this
 /// adapter.
+///
+/// If a hardware fault leaves the peripheral unrecoverable during cleanup, the
+/// adapter enters a poisoned state: subsequent operations return
+/// [`ErrorKind::Poisoned`] and [`free`](Self::free) returns `Err(self)`.
 pub struct Lpc55Hashcrypt {
-    peripheral: HASHCRYPT,
+    peripheral: Option<HASHCRYPT>,
+    adapter_id: u32,
     mask_seed: u32,
     next_session_id: u64,
     active_hash_session: Option<u64>,
+    aes_key_loaded: bool,
+    poisoned: bool,
 }
 
 impl Lpc55Hashcrypt {
@@ -75,8 +89,13 @@ impl Lpc55Hashcrypt {
     /// `mask_seed` seeds the peripheral's AES DPA `MASK` registers; take it
     /// from the hardware TRNG. Zero is replaced by a fixed non-zero seed.
     pub fn new(peripheral: HASHCRYPT, mask_seed: u32) -> Self {
+        let mut adapter_id = NEXT_ADAPTER_ID.fetch_add(1, Ordering::Relaxed);
+        if adapter_id == 0 {
+            adapter_id = NEXT_ADAPTER_ID.fetch_add(1, Ordering::Relaxed);
+        }
         let mut machine = Self {
-            peripheral,
+            peripheral: Some(peripheral),
+            adapter_id,
             mask_seed: if mask_seed == 0 {
                 0x9e37_79b9
             } else {
@@ -84,15 +103,34 @@ impl Lpc55Hashcrypt {
             },
             next_session_id: 1,
             active_hash_session: None,
+            aes_key_loaded: false,
+            poisoned: false,
         };
         machine.clear_engine();
         machine
     }
 
-    /// Clear engine state and release the underlying `HASHCRYPT` peripheral.
-    pub fn free(mut self) -> HASHCRYPT {
+    /// Clear engine state and release the underlying `HASHCRYPT` peripheral,
+    /// or return `Err(self)` if a cleanup failure left the peripheral poisoned.
+    pub fn free(mut self) -> Result<HASHCRYPT, Self> {
+        if self.poisoned {
+            return Err(self);
+        }
         self.clear_engine();
+        if self.poisoned {
+            return Err(self);
+        }
+        Ok(self
+            .peripheral
+            .take()
+            .expect("peripheral present until free"))
+    }
+
+    #[inline]
+    fn regs(&self) -> &HASHCRYPT {
         self.peripheral
+            .as_ref()
+            .expect("peripheral present while alive")
     }
 
     /// HMAC-SHA256 over the concatenated `parts` (RFC 2104).
@@ -155,23 +193,71 @@ impl Lpc55Hashcrypt {
         seed
     }
 
-    /// Reset mode to disabled, clear masks, and invalidate any active hash
-    /// session.
+    fn matches_session(&self, state: &Sha256State) -> bool {
+        state.adapter_id == self.adapter_id && self.active_hash_session == Some(state.session_id)
+    }
+
+    /// Scrub any loaded AES key schedule, disable the engine, clear masks, and
+    /// invalidate any active hash session. Marks the adapter poisoned if the
+    /// peripheral does not settle cleanly.
     fn clear_engine(&mut self) {
         self.active_hash_session = None;
-        self.peripheral.ctrl.write(|w| w.new_hash().start());
-        self.peripheral
-            .ctrl
-            .write(|w| w.new_hash().start().mode().disabled());
-        self.peripheral.status.write(|w| w.error().set_bit());
-        for m in &self.peripheral.mask {
+        let Some(hw) = self.peripheral.as_ref() else {
+            return;
+        };
+
+        if self.aes_key_loaded {
+            // Overwrite the internal AES key schedule with a zero key before
+            // disabling the engine so key material does not linger in registers.
+            hw.cryptcfg.write(|w| {
+                w.aesmode()
+                    .ecb()
+                    .aesdecrypt()
+                    .encrypt()
+                    .aessecret()
+                    .normal_way()
+                    .aeskeysz()
+                    .bits_128()
+            });
+            hw.ctrl.write(|w| w.new_hash().start());
+            hw.ctrl.write(|w| w.new_hash().start().mode().aes());
+            hw.status.write(|w| w.error().set_bit());
+
+            let ready = (0..SPIN_LIMIT).any(|_| hw.status.read().waiting().is_waiting());
+            if ready {
+                hw.indata.write(|w| unsafe { w.bits(0) });
+                for reg in hw.alias.iter().take(3) {
+                    reg.write(|w| unsafe { w.bits(0) });
+                }
+                let settled = (0..SPIN_LIMIT).any(|_| {
+                    let s = hw.status.read();
+                    s.waiting().is_waiting() && s.needkey().is_not_need()
+                });
+                if !settled {
+                    self.poisoned = true;
+                }
+            } else {
+                self.poisoned = true;
+            }
+            self.aes_key_loaded = false;
+        }
+
+        hw.ctrl.write(|w| w.new_hash().start());
+        hw.ctrl.write(|w| w.new_hash().start().mode().disabled());
+        hw.status.write(|w| w.error().set_bit());
+        for m in &hw.mask {
             m.write(|w| unsafe { w.bits(0) });
+        }
+
+        if hw.status.read().error().is_error() || !hw.ctrl.read().mode().is_disabled() {
+            self.poisoned = true;
         }
     }
 
     fn wait_waiting(&self) -> Result<(), ErrorKind> {
+        let hw = self.regs();
         for _ in 0..SPIN_LIMIT {
-            let status = self.peripheral.status.read();
+            let status = hw.status.read();
             if status.error().is_error() {
                 return Err(ErrorKind::Backend);
             }
@@ -183,8 +269,9 @@ impl Lpc55Hashcrypt {
     }
 
     fn wait_digest(&self) -> Result<(), ErrorKind> {
+        let hw = self.regs();
         for _ in 0..SPIN_LIMIT {
-            let status = self.peripheral.status.read();
+            let status = hw.status.read();
             if status.error().is_error() {
                 return Err(ErrorKind::Backend);
             }
@@ -196,12 +283,12 @@ impl Lpc55Hashcrypt {
     }
 
     fn feed_sha256_block(&self, block: &[u8; SHA256_BLOCK]) -> Result<(), ErrorKind> {
+        // STATUS.WAITING indicates the 16-word input buffer is ready for a
+        // full 64-byte SHA-256 block (UM11126 §44.6.2).
         self.wait_waiting()?;
-        // UM11126 §44.6.7: in SHA-256 mode, words are written little-endian
-        // into INDATA (each word's byte 0 is the first message byte).
+        let hw = self.regs();
         for chunk in block.as_chunks::<4>().0 {
-            self.peripheral
-                .indata
+            hw.indata
                 .write(|w| unsafe { w.bits(u32::from_le_bytes(*chunk)) });
         }
         Ok(())
@@ -209,15 +296,24 @@ impl Lpc55Hashcrypt {
 
     /// Configure `HASHCRYPT` for AES-128 ECB encryption and load `key`.
     fn setup_aes128_ecb(&mut self, key: &[u8; 16]) -> Result<(), ErrorKind> {
+        if self.poisoned {
+            return Err(ErrorKind::Poisoned);
+        }
         self.active_hash_session = None;
 
         // Populate DPA masks before loading the key.
-        for i in 0..4 {
-            let word = self.next_mask_word();
-            self.peripheral.mask[i].write(|w| unsafe { w.bits(word) });
+        let masks = [
+            self.next_mask_word(),
+            self.next_mask_word(),
+            self.next_mask_word(),
+            self.next_mask_word(),
+        ];
+        let hw = self.regs();
+        for (reg, word) in hw.mask.iter().zip(masks) {
+            reg.write(|w| unsafe { w.bits(word) });
         }
 
-        self.peripheral.cryptcfg.write(|w| {
+        hw.cryptcfg.write(|w| {
             w.aesmode()
                 .ecb()
                 .aesdecrypt()
@@ -237,23 +333,22 @@ impl Lpc55Hashcrypt {
         });
 
         // NEW_HASH must be written before switching into AES mode.
-        self.peripheral.ctrl.write(|w| w.new_hash().start());
-        self.peripheral
-            .ctrl
-            .write(|w| w.new_hash().start().mode().aes());
+        hw.ctrl.write(|w| w.new_hash().start());
+        hw.ctrl.write(|w| w.new_hash().start().mode().aes());
 
         self.wait_waiting()?;
+        self.aes_key_loaded = true;
+        let hw = self.regs();
         let words = key.as_chunks::<4>().0;
-        self.peripheral
-            .indata
+        hw.indata
             .write(|w| unsafe { w.bits(u32::from_le_bytes(words[0])) });
         for (idx, word) in words[1..].iter().enumerate() {
-            self.peripheral.alias[idx].write(|w| unsafe { w.bits(u32::from_le_bytes(*word)) });
+            hw.alias[idx].write(|w| unsafe { w.bits(u32::from_le_bytes(*word)) });
         }
 
         // Wait for key expansion to finish (WAITING=1, NEEDKEY=0).
         self.wait_waiting()?;
-        if self.peripheral.status.read().needkey().is_need() {
+        if self.regs().status.read().needkey().is_need() {
             return Err(ErrorKind::Backend);
         }
         Ok(())
@@ -262,20 +357,21 @@ impl Lpc55Hashcrypt {
     /// Encrypt a single 16-byte block in place after [`setup_aes128_ecb`].
     fn aes128_ecb_block(&self, block: &mut [u8; 16]) -> Result<(), ErrorKind> {
         self.wait_waiting()?;
+        let hw = self.regs();
         let words = block.as_chunks::<4>().0;
-        self.peripheral
-            .indata
+        hw.indata
             .write(|w| unsafe { w.bits(u32::from_le_bytes(words[0])) });
         for (idx, word) in words[1..].iter().enumerate() {
-            self.peripheral.alias[idx].write(|w| unsafe { w.bits(u32::from_le_bytes(*word)) });
+            hw.alias[idx].write(|w| unsafe { w.bits(u32::from_le_bytes(*word)) });
         }
 
         self.wait_digest()?;
+        let hw = self.regs();
         for (dst, reg) in block
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
-            .zip(self.peripheral.digest0[..4].iter())
+            .zip(hw.digest0[..4].iter())
         {
             *dst = reg.read().bits().to_be_bytes();
         }
@@ -290,6 +386,9 @@ impl Lpc55Hashcrypt {
         buf: &mut [u8],
         encrypt: bool,
     ) -> Result<Zeroizing<[u8; 16]>, ErrorKind> {
+        if self.poisoned {
+            return Err(ErrorKind::Poisoned);
+        }
         if (buf.len() as u64) > MAX_GCM_BYTES {
             return Err(ErrorKind::Length);
         }
@@ -325,6 +424,9 @@ impl Lpc55Hashcrypt {
         })();
 
         self.clear_engine();
+        if self.poisoned {
+            return Err(ErrorKind::Poisoned);
+        }
         result
     }
 
@@ -347,6 +449,12 @@ impl Lpc55Hashcrypt {
     }
 }
 
+impl Drop for Lpc55Hashcrypt {
+    fn drop(&mut self) {
+        self.clear_engine();
+    }
+}
+
 impl ErrorType for Lpc55Hashcrypt {
     type Error = ErrorKind;
 }
@@ -357,6 +465,9 @@ impl HashParams<Sha256> for Lpc55Hashcrypt {
 
 impl Hash<Sha256> for Lpc55Hashcrypt {
     fn init(&mut self) -> Result<State<Sha256, Sha256State>, ErrorKind> {
+        if self.poisoned {
+            return Err(ErrorKind::Poisoned);
+        }
         let id = self.next_session_id;
         self.next_session_id = id.wrapping_add(1);
         if self.next_session_id == 0 {
@@ -365,12 +476,12 @@ impl Hash<Sha256> for Lpc55Hashcrypt {
         self.active_hash_session = Some(id);
 
         // NEW_HASH must be asserted before switching into SHA-256 mode.
-        self.peripheral.ctrl.write(|w| w.new_hash().start());
-        self.peripheral
-            .ctrl
-            .write(|w| w.new_hash().start().mode().sha2_256());
+        let hw = self.regs();
+        hw.ctrl.write(|w| w.new_hash().start());
+        hw.ctrl.write(|w| w.new_hash().start().mode().sha2_256());
 
         Ok(State::new(Sha256State {
+            adapter_id: self.adapter_id,
             session_id: id,
             tail: [0u8; SHA256_BLOCK],
             tail_len: 0,
@@ -384,11 +495,14 @@ impl Hash<Sha256> for Lpc55Hashcrypt {
         state: &mut State<Sha256, Sha256State>,
         mut data: &[u8],
     ) -> Result<(), ErrorKind> {
+        if self.poisoned {
+            return Err(ErrorKind::Poisoned);
+        }
         let inner = state.as_inner_mut();
         if inner.failed {
             return Err(ErrorKind::Backend);
         }
-        if self.active_hash_session != Some(inner.session_id) {
+        if !self.matches_session(inner) {
             inner.failed = true;
             return Err(ErrorKind::InvalidInput);
         }
@@ -426,6 +540,9 @@ impl Hash<Sha256> for Lpc55Hashcrypt {
         if result.is_err() {
             inner.failed = true;
             self.clear_engine();
+            if self.poisoned {
+                return Err(ErrorKind::Poisoned);
+            }
         }
         result
     }
@@ -435,12 +552,16 @@ impl Hash<Sha256> for Lpc55Hashcrypt {
         state: State<Sha256, Sha256State>,
         out: &mut [u8; 32],
     ) -> Result<(), ErrorKind> {
+        if self.poisoned {
+            out.zeroize();
+            return Err(ErrorKind::Poisoned);
+        }
         let inner = state.as_inner();
         if inner.failed {
             out.zeroize();
             return Err(ErrorKind::Backend);
         }
-        if self.active_hash_session != Some(inner.session_id) {
+        if !self.matches_session(inner) {
             out.zeroize();
             return Err(ErrorKind::InvalidInput);
         }
@@ -463,22 +584,41 @@ impl Hash<Sha256> for Lpc55Hashcrypt {
             }
 
             self.wait_digest()?;
-            for (dst, reg) in out
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(self.peripheral.digest0.iter())
-            {
+            let hw = self.regs();
+            for (dst, reg) in out.as_chunks_mut::<4>().0.iter_mut().zip(hw.digest0.iter()) {
                 *dst = reg.read().bits().to_be_bytes();
             }
             Ok(())
         })();
 
         self.clear_engine();
+        if self.poisoned {
+            out.zeroize();
+            return Err(ErrorKind::Poisoned);
+        }
         if result.is_err() {
             out.zeroize();
         }
         result
+    }
+
+    fn discard_state(&mut self, state: State<Sha256, Sha256State>) -> Result<(), ErrorKind> {
+        if self.poisoned {
+            return Err(ErrorKind::Poisoned);
+        }
+        let inner = state.as_inner();
+        if inner.failed {
+            return Err(ErrorKind::Backend);
+        }
+        if !self.matches_session(inner) {
+            // Reject stale state without disturbing a newer active session.
+            return Err(ErrorKind::InvalidInput);
+        }
+        self.clear_engine();
+        if self.poisoned {
+            return Err(ErrorKind::Poisoned);
+        }
+        Ok(())
     }
 }
 
@@ -490,6 +630,10 @@ impl Hkdf<Sha256> for Lpc55Hashcrypt {
     }
 
     fn expand(&mut self, prk: &[u8; 32], info: &[u8], out: &mut [u8]) -> Result<(), ErrorKind> {
+        if self.poisoned {
+            out.zeroize();
+            return Err(ErrorKind::Poisoned);
+        }
         if out.len() > 255 * 32 {
             out.zeroize();
             return Err(ErrorKind::Length);
@@ -519,6 +663,9 @@ impl BlockParams<Aes128> for Lpc55Hashcrypt {
 
 impl BlockImportKey<Aes128> for Lpc55Hashcrypt {
     fn import_block_key(&mut self, raw: &[u8; 16]) -> Result<Key<Aes128, Self::Key>, ErrorKind> {
+        if self.poisoned {
+            return Err(ErrorKind::Poisoned);
+        }
         Ok(Key::new(Lpc55AesKey(Zeroizing::new(*raw))))
     }
 }
@@ -529,6 +676,10 @@ impl BlockCipherEnc<Aes128> for Lpc55Hashcrypt {
         key: &Key<Aes128, Self::Key>,
         blocks: &mut [[u8; 16]],
     ) -> Result<(), ErrorKind> {
+        if self.poisoned {
+            blocks.as_flattened_mut().zeroize();
+            return Err(ErrorKind::Poisoned);
+        }
         if blocks.is_empty() {
             return Ok(());
         }
@@ -540,6 +691,10 @@ impl BlockCipherEnc<Aes128> for Lpc55Hashcrypt {
             Ok(())
         })();
         self.clear_engine();
+        if self.poisoned {
+            blocks.as_flattened_mut().zeroize();
+            return Err(ErrorKind::Poisoned);
+        }
         if result.is_err() {
             blocks.as_flattened_mut().zeroize();
         }
@@ -553,6 +708,9 @@ impl AeadParams<Aes128Gcm> for Lpc55Hashcrypt {
 
 impl AeadImportKey<Aes128Gcm> for Lpc55Hashcrypt {
     fn import_key(&mut self, raw: &[u8; 16]) -> Result<Key<Aes128Gcm, Self::Key>, ErrorKind> {
+        if self.poisoned {
+            return Err(ErrorKind::Poisoned);
+        }
         Ok(Key::new(Lpc55AesGcmKey(Zeroizing::new(*raw))))
     }
 }

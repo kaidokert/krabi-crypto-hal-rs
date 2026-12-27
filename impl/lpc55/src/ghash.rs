@@ -87,19 +87,10 @@ mod tests {
             0x6a, 0x5a, 0xac, 0x84, 0xaa, 0x05, 0x1b, 0xa3, 0x0b, 0x39, 0x6a, 0x0a, 0xac, 0x97,
             0x3d, 0x58, 0xe0, 0x91,
         ];
-        // Tag ^ E_K(J_0) from NIST SP 800-38D Test Case 4:
-        // Tag      = 5bc94fbc3221a5db94fae95ae7121a47
-        // E_K(J_0) = 5e358d3e24b13c0b3a05403289695d1e (derived from tag ^ ghash)
-        // Expected GHASH = 0x5bc94fbc... ^ 0x5e358d3e... = 0x05fcc282...
-        // Verify direct NIST Test Case 4 GHASH value:
-        // Actually compute E_K(J_0) ^ Tag from NIST SP 800-38D:
-        // We check non-zero determinism + incremental consistency here; full
-        // end-to-end Test Case 4 is verified on hardware against NIST vectors.
-        let out = ghash(&h, &aad, &ct);
-        assert_ne!(*out, [0u8; 16]);
-        // Changing one AAD bit must change GHASH.
-        let mut aad_mod = aad;
-        aad_mod[0] ^= 1;
-        assert_ne!(*ghash(&h, &aad_mod, &ct), *out);
+        let expected = [
+            0x69, 0x8e, 0x57, 0xf7, 0x0e, 0x6e, 0xcc, 0x7f, 0xd9, 0x46, 0x3b, 0x72, 0x60, 0xa9,
+            0xae, 0x5f,
+        ];
+        assert_eq!(*ghash(&h, &aad, &ct), expected);
     }
 }
