@@ -1,0 +1,41 @@
+[package]
+name = "krabi-crypto-hal-sam"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "Apache-2.0"
+description = "Microchip SAM D5x/E5x hardware cryptography adapter for krabi-crypto-hal."
+
+# Standalone: each chip feature targets an Arm Cortex-M4F core via atsamd-hal.
+[workspace]
+
+[features]
+default = []
+
+# Select one SAM D5x/E5x device feature.
+samd51g = ["atsamd-hal/samd51g"]
+samd51j = ["atsamd-hal/samd51j"]
+samd51n = ["atsamd-hal/samd51n"]
+samd51p = ["atsamd-hal/samd51p"]
+same51g = ["atsamd-hal/same51g"]
+same51j = ["atsamd-hal/same51j"]
+same51n = ["atsamd-hal/same51n"]
+same53j = ["atsamd-hal/same53j"]
+same53n = ["atsamd-hal/same53n"]
+same54n = ["atsamd-hal/same54n"]
+same54p = ["atsamd-hal/same54p"]
+
+# Peripheral adapters.
+aes = ["dep:subtle"]
+hash = []
+pukcc = ["dep:hex-literal", "dep:subtle"]
+sign = ["hash", "pukcc"]
+
+[dependencies]
+krabi-crypto-hal = { path = "../../krabi-crypto-hal" }
+atsamd-hal = { version = "0.23.3", default-features = false }
+cortex-m = "0.7"
+hex-literal = { version = "1", optional = true }
+subtle = { version = "2.6", default-features = false, optional = true }
+zeroize = { version = "1.8", default-features = false }
