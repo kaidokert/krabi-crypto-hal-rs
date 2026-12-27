@@ -1,0 +1,26 @@
+[package]
+name = "krabi-crypto-hal-pse84"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "Apache-2.0"
+description = "Infineon PSoC Edge E84 hardware cryptography adapter for krabi-crypto-hal."
+
+# Standalone: targets PSoC Edge E84 (Arm Cortex-M33/M55).
+[workspace]
+
+[dependencies]
+krabi-crypto-hal = { path = "../../krabi-crypto-hal" }
+rand_core = { version = "0.10", default-features = false }
+subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1.8", default-features = false }
+
+[target.'cfg(target_arch = "arm")'.dependencies]
+cortex-m = "0.7"
+bitfield = "0.13.2"
+psoc-pac-pse8x4 = { version = "0.1.0", default-features = false, features = ["crypto"] }
+
+[dev-dependencies]
+bitfield = "0.13.2"
+aes = { version = "0.9", default-features = false }
