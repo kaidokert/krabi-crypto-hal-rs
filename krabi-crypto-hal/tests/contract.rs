@@ -2,10 +2,10 @@
 //! implementations.
 
 use krabi_crypto_hal::alg::{
-    AeadAlg, Aes128, Aes128Ccm4, Aes128Ccm8, Aes128Gcm, BlockAlg, ByteArray, ChaCha20Poly1305,
-    DhAlg, EcdsaP256, EcdsaP384, Ed25519, HashAlg, P256, P384, PublicExp, RsaPss2048Sha256,
-    RsaPss3072Sha256, RsaPss4096Sha256, Sha3_256, Sha3_384, Sha3_512, Sha256, Sha384, Sha512,
-    SigAlg, X25519,
+    AeadAlg, Aes128, Aes128Ccm4, Aes128Ccm8, Aes128Gcm, Aes256, Aes256Gcm, BlockAlg, ByteArray,
+    ChaCha20Poly1305, DhAlg, EcdsaP256, EcdsaP384, Ed25519, HashAlg, P256, P384, PublicExp,
+    RsaPss2048Sha256, RsaPss3072Sha256, RsaPss4096Sha256, Sha3_256, Sha3_384, Sha3_512, Sha256,
+    Sha384, Sha512, SigAlg, X25519,
 };
 use krabi_crypto_hal::{
     Aead, AeadError, AeadImportKey, AeadParams, BlockCipherEnc, BlockImportKey, BlockParams,
@@ -513,10 +513,12 @@ fn algorithm_sizes() {
         (B::KeyBytes::LEN, B::Block::LEN)
     }
     assert_eq!(aead_sizes::<Aes128Gcm>(), (16, 12, 16));
+    assert_eq!(aead_sizes::<Aes256Gcm>(), (32, 12, 16));
     assert_eq!(aead_sizes::<Aes128Ccm8>(), (16, 13, 8));
     assert_eq!(aead_sizes::<Aes128Ccm4>(), (16, 13, 4));
     assert_eq!(aead_sizes::<ChaCha20Poly1305>(), (32, 12, 16));
     assert_eq!(block_sizes::<Aes128>(), (16, 16));
+    assert_eq!(block_sizes::<Aes256>(), (32, 16));
     assert_eq!(hash_sizes::<Sha256>(), (32, 64));
     assert_eq!(hash_sizes::<Sha384>(), (48, 128));
     assert_eq!(hash_sizes::<Sha512>(), (64, 128));
