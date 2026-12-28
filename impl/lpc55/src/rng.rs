@@ -2,9 +2,10 @@
 //!
 //! Runs startup CHI-squared online quality qualification (`MAX_CHI_SQUARED <= 4`,
 //! adjusting `COUNTER_CFG.SHIFT4X` up to 7 if needed), waits for the full
-//! 31-cycle entropy refill (`REFRESH_CNT >= 31`) and checks `LIVE_CHI_SQUARED`
-//! on every read, and enforces a continuous repetition check seeded from the
-//! discarded startup warmup words.
+//! 31-cycle entropy refill (`REFRESH_CNT >= 31`) and verifies CHI-squared
+//! quality on every read (requalifying once if `MAX_CHI_SQUARED` exceeds 4),
+//! and enforces a continuous repetition check seeded from the discarded
+//! startup warmup words.
 
 use krabi_crypto_hal::ErrorKind;
 use lpc55_pac::RNG;
@@ -13,11 +14,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// Full entropy refill count required before reading `RANDOM_NUMBER`.
 const MIN_REFRESH_CNT: u8 = 31;
-/// Maximum accepted startup CHI-squared value.
-const MAX_STARTUP_CHI_SQUARED: u8 = 4;
-/// Maximum accepted live CHI-squared value on ongoing reads (catches entropy
-/// collapse without latching single statistical tail events over long uptime).
-const MAX_LIVE_CHI_SQUARED: u8 = 12;
+/// Maximum accepted CHI-squared value (`MAX_CHI_SQUARED` and `LIVE_CHI_SQUARED`).
+const MAX_CHI_SQUARED: u8 = 4;
 /// Maximum `COUNTER_CFG.SHIFT4X` value supported by the 3-bit field.
 const MAX_SHIFT4X: u8 = 7;
 /// Bounded spin limit for a single entropy refill wait.
@@ -78,17 +76,22 @@ impl Lpc55Rng {
         false
     }
 
-    /// Run startup CHI-squared qualification on Rev 1B silicon, returning the
-    /// last discarded warmup word to seed the continuous repetition check.
+    /// Run startup CHI-squared qualification on Rev 1B silicon starting from
+    /// `SHIFT4X = 0`, returning the last discarded warmup word to seed the
+    /// continuous repetition check.
     fn qualify_startup(&mut self) -> Option<u32> {
-        // DATA_SEL = 2 (0b10) selects `RANDOM_NUMBER` as the online CHI-squared
-        // test source. Start from SHIFT4X = 0 and drain bounded warmup words
-        // until MIN <= MAX.
-        const DATA_SEL_RANDOM_NUMBER: u8 = 2;
-
         self.peripheral
             .counter_cfg
             .modify(|_, w| unsafe { w.shift4x().bits(0) });
+        self.qualify_from_current_shift()
+    }
+
+    /// Run CHI-squared qualification from the current `SHIFT4X` setting,
+    /// stepping `SHIFT4X` up to `MAX_SHIFT4X` if `MAX_CHI_SQUARED` exceeds 4.
+    fn qualify_from_current_shift(&mut self) -> Option<u32> {
+        // DATA_SEL = 2 (0b10) selects `RANDOM_NUMBER` as the online CHI-squared
+        // test source; drain bounded warmup words until MIN <= MAX.
+        const DATA_SEL_RANDOM_NUMBER: u8 = 2;
 
         loop {
             // Deactivate before changing DATA_SEL, then activate CHI-squared test.
@@ -130,7 +133,7 @@ impl Lpc55Rng {
                 .read()
                 .max_chi_squared()
                 .bits()
-                <= MAX_STARTUP_CHI_SQUARED
+                <= MAX_CHI_SQUARED
             {
                 return Some(last_word);
             }
@@ -154,28 +157,50 @@ impl Lpc55Rng {
             return Err(ErrorKind::Poisoned);
         }
 
-        if !self.wait_refill() {
-            self.poisoned = true;
-            return Err(ErrorKind::Backend);
+        // Allow at most one requalification if MAX_CHI_SQUARED drifts above 4.
+        for attempt in 0..2 {
+            if !self.wait_refill() {
+                self.poisoned = true;
+                return Err(ErrorKind::Backend);
+            }
+
+            let word = self.peripheral.random_number.read().bits();
+
+            // Check CHI-squared quality after reading so the test covers this word.
+            let val = self.peripheral.online_test_val.read();
+            let healthy = val.min_chi_squared().bits() <= val.max_chi_squared().bits()
+                && val.max_chi_squared().bits() <= MAX_CHI_SQUARED
+                && val.live_chi_squared().bits() <= MAX_CHI_SQUARED;
+            if !healthy {
+                if attempt == 0 {
+                    self.peripheral
+                        .online_test_cfg
+                        .modify(|_, w| w.activate().clear_bit());
+                    let shift = self.peripheral.counter_cfg.read().shift4x().bits();
+                    if shift < MAX_SHIFT4X {
+                        self.peripheral
+                            .counter_cfg
+                            .modify(|_, w| unsafe { w.shift4x().bits(shift + 1) });
+                        if let Some(last_warmup) = self.qualify_from_current_shift() {
+                            *self.previous_word = last_warmup;
+                            continue;
+                        }
+                    }
+                }
+                self.poisoned = true;
+                return Err(ErrorKind::Backend);
+            }
+
+            if *self.previous_word == word {
+                self.poisoned = true;
+                return Err(ErrorKind::Backend);
+            }
+            *self.previous_word = word;
+            return Ok(word);
         }
 
-        let word = self.peripheral.random_number.read().bits();
-
-        // Check live CHI-squared quality after reading so the test covers this word.
-        let val = self.peripheral.online_test_val.read();
-        if val.min_chi_squared().bits() > val.max_chi_squared().bits()
-            || val.live_chi_squared().bits() > MAX_LIVE_CHI_SQUARED
-        {
-            self.poisoned = true;
-            return Err(ErrorKind::Backend);
-        }
-
-        if *self.previous_word == word {
-            self.poisoned = true;
-            return Err(ErrorKind::Backend);
-        }
-        *self.previous_word = word;
-        Ok(word)
+        self.poisoned = true;
+        Err(ErrorKind::Backend)
     }
 }
 
