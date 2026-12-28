@@ -301,46 +301,65 @@ fn hmac_phase(hash: &pac::hash::RegisterBlock, parts: &[&[u8]]) -> Result<(), Er
 }
 
 impl Sha256State {
-    fn update_hardware(
-        &mut self,
-        hash: &pac::hash::RegisterBlock,
-        mut data: &[u8],
-    ) -> Result<(), ErrorKind> {
-        let threshold = if self.initialized {
+    fn tail_bytes(&self) -> Result<&[u8], ErrorKind> {
+        let len = usize::from(self.tail_len);
+        if len >= self.threshold() {
+            return Err(ErrorKind::Backend);
+        }
+        self.tail.get(..len).ok_or(ErrorKind::Backend)
+    }
+
+    fn threshold(&self) -> usize {
+        if self.initialized {
             SHA256_BLOCK_BYTES
         } else {
             SHA256_FIRST_SUSPEND_BYTES
-        };
-        let tail_len = usize::from(self.tail_len);
-        let needed = threshold - tail_len;
-        if data.len() < needed {
-            self.tail[tail_len..tail_len + data.len()].copy_from_slice(data);
-            self.tail_len += data.len() as u8;
-            return Ok(());
         }
+    }
 
+    fn append(&mut self, bytes: &[u8]) -> Result<(), ErrorKind> {
+        let start = usize::from(self.tail_len);
+        let space = self.tail.get_mut(start..).ok_or(ErrorKind::Backend)?;
+        let (dest, _) = space
+            .split_at_mut_checked(bytes.len())
+            .ok_or(ErrorKind::Backend)?;
+        for (slot, byte) in dest.iter_mut().zip(bytes) {
+            *slot = *byte;
+        }
+        self.tail_len = u8::try_from(start + bytes.len()).map_err(|_| ErrorKind::Backend)?;
+        Ok(())
+    }
+
+    fn update_hardware(
+        &mut self,
+        hash: &pac::hash::RegisterBlock,
+        data: &[u8],
+    ) -> Result<(), ErrorKind> {
+        let len = self.tail_bytes()?.len();
+        let threshold = self.threshold();
+        let Some((prefix, rest)) = data.split_at_checked(threshold - len) else {
+            return self.append(data);
+        };
         let _reset = HashReset(hash);
         self.resume(hash)?;
-        if tail_len == 0 {
-            write_words(hash, &data[..threshold]);
+        let first = if len == 0 {
+            prefix
         } else {
-            self.tail[tail_len..threshold].copy_from_slice(&data[..needed]);
-            write_words(hash, &self.tail[..threshold]);
-        }
+            self.append(prefix)?;
+            self.tail.get(..threshold).ok_or(ErrorKind::Backend)?
+        };
+        write_words(hash, first);
         hw::wait_block(hash)?;
-        data = &data[needed..];
-        let (blocks, remainder) = data.as_chunks::<SHA256_BLOCK_BYTES>();
+        let (blocks, remainder) = rest.as_chunks::<SHA256_BLOCK_BYTES>();
         for block in blocks {
             write_words(hash, block);
             hw::wait_block(hash)?;
         }
-
         save_context(hash, &mut self.context);
         self.initialized = true;
         self.tail.zeroize();
-        self.tail[..remainder.len()].copy_from_slice(remainder);
-        self.tail_len = remainder.len() as u8;
-        Ok(())
+        self.tail_len = 0;
+        self.append(remainder)
     }
 
     fn resume(&self, hash: &pac::hash::RegisterBlock) -> Result<(), ErrorKind> {
@@ -353,11 +372,11 @@ impl Sha256State {
     }
 
     fn finalize_hardware(&self, hash: &pac::hash::RegisterBlock) -> Result<[u8; 32], ErrorKind> {
+        let tail = self.tail_bytes()?;
         let _reset = HashReset(hash);
         self.resume(hash)?;
-        let tail_len = usize::from(self.tail_len);
-        write_words(hash, &self.tail[..tail_len]);
-        hw::finish_phase(hash, tail_len % 4)?;
+        write_words(hash, tail);
+        hw::finish_phase(hash, tail.len() % 4)?;
         hw::wait_digest(hash)?;
         Ok(hw::read_digest(hash))
     }
@@ -394,5 +413,35 @@ fn restore_context(hash: &pac::hash::RegisterBlock, context: &[u32; SHA256_CONTE
     for (index, word) in context.iter().enumerate() {
         // SAFETY: CSR0..CSR53 are 54 contiguous 32-bit registers at HASH + 0xf8.
         unsafe { core::ptr::write_volatile(csr.add(index), *word) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_tail_stops_before_the_next_suspend_boundary() {
+        for (initialized, threshold) in [(false, 68), (true, 64)] {
+            let mut state = Sha256State {
+                initialized,
+                ..Sha256State::default()
+            };
+            let bytes: [u8; 68] = core::array::from_fn(|i| i as u8);
+            for len in 0..threshold {
+                assert_eq!(state.tail_bytes().unwrap(), &bytes[..len]);
+                state.append(&bytes[len..=len]).unwrap();
+            }
+            // A complete block must be submitted before another update or finalization.
+            assert_eq!(state.tail_bytes(), Err(ErrorKind::Backend));
+        }
+    }
+
+    #[test]
+    fn oversized_append_leaves_the_tail_intact() {
+        let mut state = Sha256State::default();
+        state.append(b"abc").unwrap();
+        assert_eq!(state.append(&[0; 66]), Err(ErrorKind::Backend));
+        assert_eq!(state.tail_bytes().unwrap(), b"abc");
     }
 }

@@ -47,7 +47,7 @@ pub(crate) const P256_GY: [u8; 32] = [
 pub(crate) fn scalar_in_range(x: &[u8; 32]) -> bool {
     let mut borrow = 0u16;
     let mut nonzero = 0u8;
-    for (&byte, limit) in x.iter().zip(P256_N).rev() {
+    for (&byte, &limit) in x.iter().rev().zip(P256_N.iter().rev()) {
         borrow = u16::from(byte).wrapping_sub(u16::from(limit) + borrow) >> 15;
         nonzero |= byte;
     }

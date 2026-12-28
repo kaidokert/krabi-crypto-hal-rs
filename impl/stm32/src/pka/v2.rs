@@ -215,32 +215,19 @@ unsafe fn write_operand_be(pka: &RegisterBlock, base_word: usize, be: &[u8], wor
     }
 }
 
-unsafe fn read_operand_be(
-    pka: &RegisterBlock,
-    base_word: usize,
-    out: &mut [u8],
-    word_count: usize,
-) {
-    for w in 0..word_count {
-        let v = unsafe { ram_r(pka, base_word + w) };
-        let bb = (word_count - 1 - w) * 4;
-        out[bb] = (v >> 24) as u8;
-        out[bb + 1] = (v >> 16) as u8;
-        out[bb + 2] = (v >> 8) as u8;
-        out[bb + 3] = v as u8;
-    }
+unsafe fn read_operand_be(pka: &RegisterBlock, base_word: usize, out: &mut [u8]) {
+    unpack_operand(out, |index| unsafe { ram_r(pka, base_word + index) });
 }
 
-unsafe fn read_operand_width(
-    pka: &RegisterBlock,
-    base_word: usize,
-    out: &mut [u8],
-    byte_count: usize,
-) {
-    let words = byte_count.div_ceil(4);
-    let mut padded = Zeroizing::new([0u8; MAX_MODEXP_BYTES]);
-    unsafe { read_operand_be(pka, base_word, &mut padded[..words * 4], words) };
-    out[..byte_count].copy_from_slice(&padded[words * 4 - byte_count..words * 4]);
+// PKA returns the least significant word first. A short leading chunk
+// takes only the low bytes of the most significant word.
+fn unpack_operand(out: &mut [u8], mut read: impl FnMut(usize) -> u32) {
+    for (index, chunk) in out.rchunks_mut(4).enumerate() {
+        let word = read(index);
+        for (byte, value) in chunk.iter_mut().rev().zip(word.to_le_bytes()) {
+            *byte = value;
+        }
+    }
 }
 
 /// Zero all of PKA RAM, including the sequencer's working area, which can
@@ -262,6 +249,7 @@ fn modular_binary_enabled(
     mode: u8,
 ) -> Result<(), ErrorKind> {
     let bytes = modulus.len();
+    let out = out.get_mut(..bytes).ok_or(ErrorKind::Length)?;
     let words = bytes.div_ceil(4);
     unsafe {
         ram_w(pka, ARITH_NB_BITS, (bytes * 8) as u32);
@@ -270,7 +258,7 @@ fn modular_binary_enabled(
         write_operand_be(pka, ARITH_MODULUS, modulus, words);
     }
     pka_run(pka, poisoned, mode)?;
-    unsafe { read_operand_width(pka, ARITH_RESULT, out, bytes) };
+    unsafe { read_operand_be(pka, ARITH_RESULT, out) };
     Ok(())
 }
 
@@ -283,6 +271,7 @@ fn mod_mul_enabled(
     out: &mut [u8],
 ) -> Result<(), ErrorKind> {
     let bytes = modulus.len();
+    let out = out.get_mut(..bytes).ok_or(ErrorKind::Length)?;
     let words = bytes.div_ceil(4);
     unsafe {
         ram_w(pka, ARITH_NB_BITS, (bytes * 8) as u32);
@@ -291,16 +280,17 @@ fn mod_mul_enabled(
     }
     pka_run(pka, poisoned, MODE_ARITH_MUL)?;
     let mut product = Zeroizing::new([0u8; MAX_MODEXP_BYTES]);
-    unsafe { read_operand_be(pka, ARITH_RESULT, &mut product[..words * 8], words * 2) };
+    let product = product.get_mut(..words * 8).ok_or(ErrorKind::Backend)?;
+    unsafe { read_operand_be(pka, ARITH_RESULT, product) };
 
     unsafe {
         ram_w(pka, MODRED_OP_NB_BITS, (bytes * 16) as u32);
         ram_w(pka, MODRED_MOD_NB_BITS, (bytes * 8) as u32);
-        write_operand_be(pka, ARITH_OP1, &product[..words * 8], words * 2);
+        write_operand_be(pka, ARITH_OP1, product, words * 2);
         write_operand_be(pka, ARITH_OP2, modulus, words);
     }
     pka_run(pka, poisoned, MODE_MOD_REDUCE)?;
-    unsafe { read_operand_width(pka, ARITH_RESULT, out, bytes) };
+    unsafe { read_operand_be(pka, ARITH_RESULT, out) };
     Ok(())
 }
 
@@ -312,8 +302,9 @@ pub(super) fn modexp(
     modulus: &[u8],
     out: &mut [u8],
 ) -> Result<(), ErrorKind> {
-    pka_enable(pka, poisoned)?;
     let op_bytes = modulus.len();
+    let out = out.get_mut(..op_bytes).ok_or(ErrorKind::Length)?;
+    pka_enable(pka, poisoned)?;
     let op_words = op_bytes.div_ceil(4);
     let mod_bits = bit_len_be(modulus);
     let exp_bits = bit_len_be(exp);
@@ -330,7 +321,7 @@ pub(super) fn modexp(
     let result = if unsafe { ram_r(pka, MODEXP_ERROR) } != 0 {
         Err(ErrorKind::Backend)
     } else {
-        unsafe { read_operand_width(pka, MODEXP_RESULT, out, op_bytes) };
+        unsafe { read_operand_be(pka, MODEXP_RESULT, out) };
         Ok(())
     };
     clear_ram(pka);
@@ -409,8 +400,8 @@ pub(super) fn p256_scalar_mul(
     let result = match run {
         Ok(()) if unsafe { ram_r(pka, ECCMUL_OUT_ERROR) } == ECDSA_VALID_MAGIC => {
             unsafe {
-                read_operand_be(pka, ECCMUL_OUT_X, &mut out_xy[..32], 8);
-                read_operand_be(pka, ECCMUL_OUT_Y, &mut out_xy[32..], 8);
+                read_operand_be(pka, ECCMUL_OUT_X, &mut out_xy[..32]);
+                read_operand_be(pka, ECCMUL_OUT_Y, &mut out_xy[32..]);
             }
             Ok(())
         }
@@ -498,8 +489,8 @@ pub(super) fn ecdsa_p256_sign(
         Ok(()) => match unsafe { ram_r(pka, SIGN_OUT_ERROR) } {
             ECDSA_VALID_MAGIC => {
                 unsafe {
-                    read_operand_be(pka, SIGN_OUT_R, &mut signature[..32], 8);
-                    read_operand_be(pka, SIGN_OUT_S, &mut signature[32..], 8);
+                    read_operand_be(pka, SIGN_OUT_R, &mut signature[..32]);
+                    read_operand_be(pka, SIGN_OUT_S, &mut signature[32..]);
                 }
                 Ok(SignOutcome::Signed)
             }
@@ -550,5 +541,27 @@ impl Field25519 for Field<'_> {
 
     fn inv(&mut self, z: &[u8; 32], exp: &[u8; 32], out: &mut [u8; 32]) -> Result<(), ErrorKind> {
         modexp(self.pka, self.poisoned, z, exp, &P25519, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operand_reads_preserve_byte_order_at_every_width() {
+        let bytes: [u8; MAX_MODEXP_BYTES] = core::array::from_fn(|i| i as u8);
+        for width in 0..=bytes.len() {
+            let mut out = [0; MAX_MODEXP_BYTES];
+            let mut reads = 0;
+            unpack_operand(&mut out[..width], |index| {
+                assert_eq!(index, reads);
+                reads += 1;
+                let end = bytes.len() - 4 * index;
+                u32::from_be_bytes(bytes[end - 4..end].try_into().unwrap())
+            });
+            assert_eq!(reads, width.div_ceil(4));
+            assert_eq!(out[..width], bytes[bytes.len() - width..]);
+        }
     }
 }
