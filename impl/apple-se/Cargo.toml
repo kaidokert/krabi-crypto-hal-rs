@@ -1,0 +1,20 @@
+[package]
+name = "krabi-crypto-hal-apple-se"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+description = "Apple Secure Enclave (Security.framework) adapter for krabi-crypto-hal: P-256 signing and key exchange."
+license = "Apache-2.0"
+
+# Standalone: builds only for macOS, so it cannot be a member of a workspace
+# that CI builds on other hosts.
+[workspace]
+
+[dependencies]
+krabi-crypto-hal = { path = "../../krabi-crypto-hal" }
+core-foundation-sys = "0.8"
+
+[dev-dependencies]
+sha2 = "0.10"
+p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
