@@ -1,10 +1,10 @@
 //! Hardware TRNG adapter for the NXP LPC55S6x `RNG` peripheral (Rev 1B).
 //!
-//! Runs the UM11126 §48.14.5 / NXP `fsl_rng.c` startup CHI-squared online
-//! quality test (`MAX_CHI_SQUARED <= 4`, adjusting `COUNTER_CFG.SHIFT4X` up to
-//! 7 if needed), waits for the full 31-cycle entropy refill (`REFRESH_CNT >= 31`)
-//! and checks `MAX_CHI_SQUARED` on every read, and enforces a continuous
-//! repetition check persisted across adapter reconstructions.
+//! Runs startup CHI-squared online quality qualification (`MAX_CHI_SQUARED <= 4`,
+//! adjusting `COUNTER_CFG.SHIFT4X` up to 7 if needed), waits for the full
+//! 31-cycle entropy refill (`REFRESH_CNT >= 31`) and checks `MAX_CHI_SQUARED`
+//! on every read, and enforces a continuous repetition check persisted across
+//! adapter reconstructions.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -13,10 +13,9 @@ use lpc55_pac::RNG;
 use rand_core::{TryCryptoRng, TryRng};
 use zeroize::{Zeroize, Zeroizing};
 
-/// Full entropy refill count required before reading `RANDOM_NUMBER`
-/// (UM11126 §48.14.7 / NXP `fsl_rng.c`).
+/// Full entropy refill count required before reading `RANDOM_NUMBER`.
 const MIN_REFRESH_CNT: u8 = 31;
-/// Maximum accepted CHI-squared value (matching NXP `fsl_rng.c`).
+/// Maximum accepted online CHI-squared value.
 const MAX_CHI_SQUARED: u8 = 4;
 /// Maximum `COUNTER_CFG.SHIFT4X` value supported by the 3-bit field.
 const MAX_SHIFT4X: u8 = 7;
@@ -84,8 +83,7 @@ impl Lpc55Rng {
         false
     }
 
-    /// Run UM11126 §48.14.5 / NXP `fsl_rng.c` startup CHI-squared qualification
-    /// for Rev 1B silicon.
+    /// Run startup CHI-squared qualification on Rev 1B silicon.
     fn qualify_startup(&mut self) -> bool {
         // DATA_SEL = 2 (0b10) selects `RANDOM_NUMBER` as the online CHI-squared
         // test source. The accumulator advances as `RANDOM_NUMBER` words are

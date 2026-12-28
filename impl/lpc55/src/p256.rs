@@ -2,8 +2,8 @@
 //! RFC 6979 ECDSA signing accelerated by `Lpc55Casper` and `Lpc55Hashcrypt`.
 //!
 //! Field and scalar multiplications run on CASPER's 64x64 hardware MAC; point
-//! addition and doubling use the complete projective formulas for `a = -3`
-//! (Renes–Costello–Batina, 2015) with constant-time scalar multiplication.
+//! addition and doubling use complete projective formulas for `a = -3` with
+//! constant-time scalar multiplication.
 
 use krabi_crypto_hal::alg::{EcdsaP256, P256};
 use krabi_crypto_hal::{
@@ -485,8 +485,7 @@ impl Point {
     }
 }
 
-/// Complete projective point addition for short Weierstrass curves with `a = -3`
-/// (Renes–Costello–Batina 2015, Algorithm 4).
+/// Complete projective point addition for short Weierstrass curves with `a = -3`.
 fn point_add(casper: &mut Lpc55Casper, p: &Point, q: &Point) -> Result<Point, ErrorKind> {
     let b = casper.mont_mul_4(&B_LIMBS, &P_R2, &P_LIMBS, P_N0_PRIME)?;
 
@@ -541,8 +540,7 @@ fn point_add(casper: &mut Lpc55Casper, p: &Point, q: &Point) -> Result<Point, Er
     })
 }
 
-/// Complete projective point doubling for `a = -3` (Renes–Costello–Batina 2015,
-/// Algorithm 6).
+/// Complete projective point doubling for `a = -3`.
 fn point_double(casper: &mut Lpc55Casper, p: &Point) -> Result<Point, ErrorKind> {
     let b = casper.mont_mul_4(&B_LIMBS, &P_R2, &P_LIMBS, P_N0_PRIME)?;
 
