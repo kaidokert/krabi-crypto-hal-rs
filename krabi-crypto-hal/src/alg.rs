@@ -108,6 +108,17 @@ impl AeadAlg for Aes128Gcm {
 }
 
 marker!(
+    /// AES-256-GCM (NIST SP 800-38D): 32-octet key, 12-octet nonce, 16-octet
+    /// tag.
+    Aes256Gcm
+);
+impl AeadAlg for Aes256Gcm {
+    type KeyBytes = [u8; 32];
+    type Nonce = [u8; 12];
+    type Tag = [u8; 16];
+}
+
+marker!(
     /// AES-128-CCM (RFC 3610; COSE algorithm 10, `AES-CCM-16-64-128`):
     /// 16-octet key, 13-octet nonce (`L = 2`), 8-octet tag.
     Aes128Ccm8
@@ -146,6 +157,15 @@ marker!(
 );
 impl BlockAlg for Aes128 {
     type KeyBytes = [u8; 16];
+    type Block = [u8; 16];
+}
+
+marker!(
+    /// AES with a 256-bit key.
+    Aes256
+);
+impl BlockAlg for Aes256 {
+    type KeyBytes = [u8; 32];
     type Block = [u8; 16];
 }
 
