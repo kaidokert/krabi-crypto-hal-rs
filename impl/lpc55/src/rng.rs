@@ -159,7 +159,9 @@ impl Lpc55Rng {
             return Err(ErrorKind::Backend);
         }
 
-        // Check live CHI-squared quality before releasing the word.
+        let word = self.peripheral.random_number.read().bits();
+
+        // Check live CHI-squared quality after reading so the test covers this word.
         let val = self.peripheral.online_test_val.read();
         if val.min_chi_squared().bits() > val.max_chi_squared().bits()
             || val.live_chi_squared().bits() > MAX_LIVE_CHI_SQUARED
@@ -168,7 +170,6 @@ impl Lpc55Rng {
             return Err(ErrorKind::Backend);
         }
 
-        let word = self.peripheral.random_number.read().bits();
         if *self.previous_word == word {
             self.poisoned = true;
             return Err(ErrorKind::Backend);
