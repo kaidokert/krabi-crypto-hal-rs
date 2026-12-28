@@ -2,11 +2,9 @@
 //!
 //! Runs startup CHI-squared online quality qualification (`MAX_CHI_SQUARED <= 4`,
 //! adjusting `COUNTER_CFG.SHIFT4X` up to 7 if needed), waits for the full
-//! 31-cycle entropy refill (`REFRESH_CNT >= 31`) and checks `MAX_CHI_SQUARED`
-//! on every read, and enforces a continuous repetition check persisted across
-//! adapter reconstructions.
-
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+//! 31-cycle entropy refill (`REFRESH_CNT >= 31`) and checks `LIVE_CHI_SQUARED`
+//! on every read, and enforces a continuous repetition check seeded from the
+//! discarded startup warmup words.
 
 use krabi_crypto_hal::ErrorKind;
 use lpc55_pac::RNG;
@@ -15,19 +13,18 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// Full entropy refill count required before reading `RANDOM_NUMBER`.
 const MIN_REFRESH_CNT: u8 = 31;
-/// Maximum accepted online CHI-squared value.
-const MAX_CHI_SQUARED: u8 = 4;
+/// Maximum accepted startup CHI-squared value.
+const MAX_STARTUP_CHI_SQUARED: u8 = 4;
+/// Maximum accepted live CHI-squared value on ongoing reads (catches entropy
+/// collapse without latching single statistical tail events over long uptime).
+const MAX_LIVE_CHI_SQUARED: u8 = 12;
 /// Maximum `COUNTER_CFG.SHIFT4X` value supported by the 3-bit field.
 const MAX_SHIFT4X: u8 = 7;
 /// Bounded spin limit for a single entropy refill wait.
 const SPIN_LIMIT: usize = 500_000;
-/// Maximum warmup words consumed per `SHIFT4X` step while waiting for the
-/// `RANDOM_NUMBER` online CHI-squared accumulator to report a sample.
-const STARTUP_WORD_LIMIT: usize = 64;
-
-/// Persistent repetition-check history across `free()` + `new()`.
-static PREVIOUS_SEEN: AtomicBool = AtomicBool::new(false);
-static PREVIOUS_WORD: AtomicU32 = AtomicU32::new(0);
+/// Maximum warmup words consumed per `SHIFT4X` step (256 words = 8,192 bits,
+/// covering the 4,096-bit `RANDOM_NUMBER` CHI-squared window with margin).
+const STARTUP_WORD_LIMIT: usize = 256;
 
 /// Hardware true-random generator owning the LPC55S6x `RNG` peripheral
 /// (targeting Rev 1B silicon).
@@ -38,10 +35,11 @@ static PREVIOUS_WORD: AtomicU32 = AtomicU32::new(0);
 ///
 /// [`Lpc55Rng::new`] runs the hardware CHI-squared startup qualification. If
 /// qualification fails, or if any subsequent refill/health/repetition check
-/// fails, the adapter enters a poisoned state: all reads return
-/// [`ErrorKind::Poisoned`] and [`free`](Self::free) returns `Err(self)`.
+/// fails, the adapter enters a poisoned state and all subsequent reads return
+/// [`ErrorKind::Poisoned`].
 pub struct Lpc55Rng {
     peripheral: RNG,
+    previous_word: Zeroizing<u32>,
     poisoned: bool,
 }
 
@@ -55,22 +53,19 @@ impl Lpc55Rng {
     pub fn new(peripheral: RNG) -> Self {
         let mut rng = Self {
             peripheral,
+            previous_word: Zeroizing::new(0),
             poisoned: false,
         };
-        if !rng.qualify_startup() {
-            rng.poisoned = true;
+        match rng.qualify_startup() {
+            Some(last_warmup) => *rng.previous_word = last_warmup,
+            None => rng.poisoned = true,
         }
         rng
     }
 
-    /// Release the underlying `RNG` peripheral, or return `Err(self)` if a
-    /// health-check or timeout fault poisoned the generator.
-    pub fn free(self) -> Result<RNG, Self> {
-        if self.poisoned {
-            Err(self)
-        } else {
-            Ok(self.peripheral)
-        }
+    /// Release the underlying `RNG` peripheral.
+    pub fn free(self) -> RNG {
+        self.peripheral
     }
 
     /// Wait for the full 31-cycle entropy refill before reading `RANDOM_NUMBER`.
@@ -83,12 +78,17 @@ impl Lpc55Rng {
         false
     }
 
-    /// Run startup CHI-squared qualification on Rev 1B silicon.
-    fn qualify_startup(&mut self) -> bool {
+    /// Run startup CHI-squared qualification on Rev 1B silicon, returning the
+    /// last discarded warmup word to seed the continuous repetition check.
+    fn qualify_startup(&mut self) -> Option<u32> {
         // DATA_SEL = 2 (0b10) selects `RANDOM_NUMBER` as the online CHI-squared
-        // test source. The accumulator advances as `RANDOM_NUMBER` words are
-        // consumed, so we drain bounded warmup words until MIN <= MAX.
+        // test source. Start from SHIFT4X = 0 and drain bounded warmup words
+        // until MIN <= MAX.
         const DATA_SEL_RANDOM_NUMBER: u8 = 2;
+
+        self.peripheral
+            .counter_cfg
+            .modify(|_, w| unsafe { w.shift4x().bits(0) });
 
         loop {
             // Deactivate before changing DATA_SEL, then activate CHI-squared test.
@@ -107,12 +107,13 @@ impl Lpc55Rng {
 
             // Consume warmup words until initial CHI-squared accumulation completes
             // (MIN_CHI_SQUARED <= MAX_CHI_SQUARED).
+            let mut last_word = 0u32;
             let mut accumulated = false;
             for _ in 0..STARTUP_WORD_LIMIT {
                 if !self.wait_refill() {
-                    return false;
+                    return None;
                 }
-                let _ = self.peripheral.random_number.read().bits();
+                last_word = self.peripheral.random_number.read().bits();
                 let val = self.peripheral.online_test_val.read();
                 if val.min_chi_squared().bits() <= val.max_chi_squared().bits() {
                     accumulated = true;
@@ -120,7 +121,7 @@ impl Lpc55Rng {
                 }
             }
             if !accumulated {
-                return false;
+                return None;
             }
 
             if self
@@ -129,9 +130,9 @@ impl Lpc55Rng {
                 .read()
                 .max_chi_squared()
                 .bits()
-                <= MAX_CHI_SQUARED
+                <= MAX_STARTUP_CHI_SQUARED
             {
-                return true;
+                return Some(last_word);
             }
 
             // Quality threshold not met: deactivate and step SHIFT4X up to MAX_SHIFT4X.
@@ -140,7 +141,7 @@ impl Lpc55Rng {
                 .modify(|_, w| w.activate().clear_bit());
             let shift = self.peripheral.counter_cfg.read().shift4x().bits();
             if shift >= MAX_SHIFT4X {
-                return false;
+                return None;
             }
             self.peripheral
                 .counter_cfg
@@ -158,22 +159,21 @@ impl Lpc55Rng {
             return Err(ErrorKind::Backend);
         }
 
-        // Verify online CHI-squared health before releasing the word.
+        // Check live CHI-squared quality before releasing the word.
         let val = self.peripheral.online_test_val.read();
         if val.min_chi_squared().bits() > val.max_chi_squared().bits()
-            || val.max_chi_squared().bits() > MAX_CHI_SQUARED
+            || val.live_chi_squared().bits() > MAX_LIVE_CHI_SQUARED
         {
             self.poisoned = true;
             return Err(ErrorKind::Backend);
         }
 
         let word = self.peripheral.random_number.read().bits();
-        if PREVIOUS_SEEN.load(Ordering::Relaxed) && PREVIOUS_WORD.load(Ordering::Relaxed) == word {
+        if *self.previous_word == word {
             self.poisoned = true;
             return Err(ErrorKind::Backend);
         }
-        PREVIOUS_WORD.store(word, Ordering::Relaxed);
-        PREVIOUS_SEEN.store(true, Ordering::Relaxed);
+        *self.previous_word = word;
         Ok(word)
     }
 }
@@ -192,6 +192,9 @@ impl TryRng for Lpc55Rng {
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        if self.poisoned {
+            return Err(ErrorKind::Poisoned);
+        }
         for chunk in dest.chunks_mut(4) {
             match self.next_checked_word() {
                 Ok(word) => {

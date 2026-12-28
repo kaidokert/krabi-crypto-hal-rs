@@ -5,8 +5,8 @@
 //!   AES-128-GCM.
 //! - `CASPER`: Montgomery modular exponentiation (`ModExp<PublicExp>`) and
 //!   NIST P-256 (`Verify<EcdsaP256>`, `KeyExchange<P256>`, and `Sign<EcdsaP256>`
-//!   via [`Lpc55Signer`]).
-//! - `RNG`: fallible hardware TRNG ([`Lpc55Rng`]) implementing
+//!   via `Lpc55Signer`).
+//! - `RNG`: fallible hardware TRNG (`Lpc55Rng`) implementing
 //!   `rand_core::TryRng` and `rand_core::TryCryptoRng`.
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]

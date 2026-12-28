@@ -34,11 +34,12 @@ const N_LIMBS: Limbs = [
 ];
 const N_N0_PRIME: u64 = mont_n0_prime(N_LIMBS[0]);
 
-const B_LIMBS: Limbs = [
-    0x3bce_3c3e_27d2_604b,
-    0x651d_06b0_cc53_b0f6,
-    0xb3eb_bd55_7698_86bc,
-    0x5ac6_35d8_aa3a_93e7,
+/// Curve parameter `b * 2^256 mod p` in Montgomery form.
+const B_MONT: Limbs = [
+    0xd89c_df62_29c4_bddf,
+    0xacf0_05cd_7884_3090,
+    0xe5a2_20ab_f721_2ed6,
+    0xdc30_061d_0487_4834,
 ];
 const GX_LIMBS: Limbs = [
     0xf4a1_3945_d898_c296,
@@ -112,6 +113,9 @@ impl<'a> Lpc55Signer<'a> {
         &mut self,
         raw: &[u8; 32],
     ) -> Result<SigningKey<EcdsaP256, Lpc55P256Key>, ErrorKind> {
+        if self.casper.is_poisoned() {
+            return Err(ErrorKind::Poisoned);
+        }
         let mut scalar = Zeroizing::new(be32_to_limbs(raw));
         if !scalar_in_range(&scalar) {
             return Err(ErrorKind::InvalidInput);
@@ -162,6 +166,9 @@ impl Sign<EcdsaP256> for Lpc55Signer<'_> {
         signature: &mut [u8; 64],
     ) -> Result<(), ErrorKind> {
         signature.fill(0);
+        if self.casper.is_poisoned() {
+            return Err(ErrorKind::Poisoned);
+        }
         let key = key.as_inner();
         let digest_limbs = reduce_mod_n(&be32_to_limbs(input));
         let mut digest_be = [0u8; 32];
@@ -204,7 +211,7 @@ impl Sign<EcdsaP256> for Lpc55Signer<'_> {
                             let rd_m = Zeroizing::new(
                                 self.casper.mont_mul_4(&r_m, &d_m, &N_LIMBS, N_N0_PRIME)?,
                             );
-                            let z_plus_rd = add_mod(&z_m, &rd_m, &N_LIMBS);
+                            let z_plus_rd = Zeroizing::new(add_mod(&z_m, &rd_m, &N_LIMBS));
                             let s_m = self
                                 .casper
                                 .mont_mul_4(&k_inv_m, &z_plus_rd, &N_LIMBS, N_N0_PRIME)?;
@@ -213,7 +220,7 @@ impl Sign<EcdsaP256> for Lpc55Signer<'_> {
                                 .mont_mul_4(&s_m, &ONE_LIMBS, &N_LIMBS, N_N0_PRIME)?;
 
                             if !is_zero(&s) {
-                                let mut sig = [0u8; 64];
+                                let mut sig = Zeroizing::new([0u8; 64]);
                                 limbs_to_be32(&r, &mut sig[..32]);
                                 limbs_to_be32(&s, &mut sig[32..]);
                                 // Verify the produced signature before returning it.
@@ -224,7 +231,7 @@ impl Sign<EcdsaP256> for Lpc55Signer<'_> {
                                     &sig,
                                 ) {
                                     Ok(()) => {
-                                        *signature = sig;
+                                        *signature = *sig;
                                         return Ok(());
                                     }
                                     Err(VerifyError::Machine(e)) => return Err(e),
@@ -258,6 +265,9 @@ impl KeyExchange<P256> for Lpc55Casper {
         public: &mut [u8; 64],
     ) -> Result<Secret<P256, Self::Secret>, ErrorKind> {
         public.fill(0);
+        if self.is_poisoned() {
+            return Err(ErrorKind::Poisoned);
+        }
         let scalar = Zeroizing::new(be32_to_limbs(entropy));
         if !scalar_in_range(&scalar) {
             return Err(ErrorKind::InvalidInput);
@@ -287,6 +297,9 @@ impl KeyExchange<P256> for Lpc55Casper {
         shared: &mut [u8; 32],
     ) -> Result<(), ErrorKind> {
         shared.fill(0);
+        if self.is_poisoned() {
+            return Err(ErrorKind::Poisoned);
+        }
         let peer_x = be32_to_limbs(&peer[..32]);
         let peer_y = be32_to_limbs(&peer[32..]);
         if !less_than(&peer_x, &P_LIMBS) || !less_than(&peer_y, &P_LIMBS) {
@@ -335,6 +348,9 @@ impl Verify<EcdsaP256> for Lpc55Casper {
         public_key: &[u8; 64],
         signature: &[u8; 64],
     ) -> Result<(), VerifyError<ErrorKind>> {
+        if self.is_poisoned() {
+            return Err(VerifyError::Machine(ErrorKind::Poisoned));
+        }
         let qx = be32_to_limbs(&public_key[..32]);
         let qy = be32_to_limbs(&public_key[32..]);
         let r = be32_to_limbs(&signature[..32]);
@@ -406,7 +422,6 @@ impl Verify<EcdsaP256> for Lpc55Casper {
 
 /// Homogeneous projective point `(X : Y : Z)` in Montgomery form mod `p`.
 /// Point at infinity is `(0 : R : 0)`.
-#[derive(Clone, Copy)]
 struct Point {
     x: Limbs,
     y: Limbs,
@@ -443,13 +458,12 @@ impl Point {
     ) -> Result<Option<Self>, ErrorKind> {
         let x = casper.mont_mul_4(x_raw, &P_R2, &P_LIMBS, P_N0_PRIME)?;
         let y = casper.mont_mul_4(y_raw, &P_R2, &P_LIMBS, P_N0_PRIME)?;
-        let b = casper.mont_mul_4(&B_LIMBS, &P_R2, &P_LIMBS, P_N0_PRIME)?;
 
         let y2 = fp_mul(casper, &y, &y)?;
         let x2 = fp_mul(casper, &x, &x)?;
         let x3 = fp_mul(casper, &x2, &x)?;
         let three_x = fp_add(&fp_add(&x, &x), &x);
-        let rhs = fp_add(&fp_sub(&x3, &three_x), &b);
+        let rhs = fp_add(&fp_sub(&x3, &three_x), &B_MONT);
 
         if limbs_ct_eq(&y2, &rhs) {
             Ok(Some(Self { x, y, z: P_R }))
@@ -460,13 +474,15 @@ impl Point {
 
     /// Convert to standard (non-Montgomery) affine `(x, y)`, or `Ok(None)` if
     /// `self` is the point at infinity (`Z == 0`).
-    fn to_affine(self, casper: &mut Lpc55Casper) -> Result<Option<(Limbs, Limbs)>, ErrorKind> {
+    fn to_affine(&self, casper: &mut Lpc55Casper) -> Result<Option<(Limbs, Limbs)>, ErrorKind> {
         if is_zero(&self.z) {
             return Ok(None);
         }
-        let z_inv = mont_pow(casper, &self.z, &P_MINUS_2, &P_LIMBS, P_N0_PRIME, &P_R)?;
-        let x_m = fp_mul(casper, &self.x, &z_inv)?;
-        let y_m = fp_mul(casper, &self.y, &z_inv)?;
+        let z_inv = Zeroizing::new(mont_pow(
+            casper, &self.z, &P_MINUS_2, &P_LIMBS, P_N0_PRIME, &P_R,
+        )?);
+        let x_m = Zeroizing::new(fp_mul(casper, &self.x, &z_inv)?);
+        let y_m = Zeroizing::new(fp_mul(casper, &self.y, &z_inv)?);
         let x = casper.mont_mul_4(&x_m, &ONE_LIMBS, &P_LIMBS, P_N0_PRIME)?;
         let y = casper.mont_mul_4(&y_m, &ONE_LIMBS, &P_LIMBS, P_N0_PRIME)?;
         Ok(Some((x, y)))
@@ -487,7 +503,7 @@ impl Point {
 
 /// Complete projective point addition for short Weierstrass curves with `a = -3`.
 fn point_add(casper: &mut Lpc55Casper, p: &Point, q: &Point) -> Result<Point, ErrorKind> {
-    let b = casper.mont_mul_4(&B_LIMBS, &P_R2, &P_LIMBS, P_N0_PRIME)?;
+    let b = B_MONT;
 
     let t0 = fp_mul(casper, &p.x, &q.x)?;
     let t1 = fp_mul(casper, &p.y, &q.y)?;
@@ -542,7 +558,7 @@ fn point_add(casper: &mut Lpc55Casper, p: &Point, q: &Point) -> Result<Point, Er
 
 /// Complete projective point doubling for `a = -3`.
 fn point_double(casper: &mut Lpc55Casper, p: &Point) -> Result<Point, ErrorKind> {
-    let b = casper.mont_mul_4(&B_LIMBS, &P_R2, &P_LIMBS, P_N0_PRIME)?;
+    let b = B_MONT;
 
     let t0 = fp_mul(casper, &p.x, &p.x)?;
     let t1 = fp_mul(casper, &p.y, &p.y)?;
@@ -601,7 +617,7 @@ fn scalar_mul(casper: &mut Lpc55Casper, scalar: &Limbs, base: &Point) -> Result<
             added.zeroize();
         }
     }
-    Ok(*acc)
+    Ok(core::mem::replace(&mut *acc, Point::IDENTITY))
 }
 
 #[inline]
@@ -629,19 +645,19 @@ fn mont_pow(
     n0_prime: u64,
     one_m: &Limbs,
 ) -> Result<Limbs, ErrorKind> {
-    let mut acc = *one_m;
+    let mut acc = Zeroizing::new(*one_m);
     for limb_idx in (0..4).rev() {
         let limb = exp[limb_idx];
         for bit in (0..64).rev() {
-            acc = casper.mont_mul_4(&acc, &acc, modulus, n0_prime)?;
-            let prod = casper.mont_mul_4(&acc, base_m, modulus, n0_prime)?;
+            *acc = casper.mont_mul_4(&acc, &acc, modulus, n0_prime)?;
+            let prod = Zeroizing::new(casper.mont_mul_4(&acc, base_m, modulus, n0_prime)?);
             let select = Choice::from(((limb >> bit) & 1) as u8);
             for i in 0..4 {
                 acc[i] = u64::conditional_select(&acc[i], &prod[i], select);
             }
         }
     }
-    Ok(acc)
+    Ok(*acc)
 }
 
 fn add_mod(a: &Limbs, b: &Limbs, m: &Limbs) -> Limbs {
@@ -651,7 +667,7 @@ fn add_mod(a: &Limbs, b: &Limbs, m: &Limbs) -> Limbs {
         let (s1, c1) = a[i].overflowing_add(b[i]);
         let (s2, c2) = s1.overflowing_add(carry);
         sum[i] = s2;
-        carry = u64::from(c1 || c2);
+        carry = u64::from(c1) | u64::from(c2);
     }
     let mut diff = [0u64; 4];
     let mut borrow = 0u64;
@@ -659,9 +675,9 @@ fn add_mod(a: &Limbs, b: &Limbs, m: &Limbs) -> Limbs {
         let (d1, b1) = sum[i].overflowing_sub(m[i]);
         let (d2, b2) = d1.overflowing_sub(borrow);
         diff[i] = d2;
-        borrow = u64::from(b1 || b2);
+        borrow = u64::from(b1) | u64::from(b2);
     }
-    let sub = Choice::from(u8::from(carry != 0 || borrow == 0));
+    let sub = !carry.ct_eq(&0) | borrow.ct_eq(&0);
     let mut out = [0u64; 4];
     for i in 0..4 {
         out[i] = u64::conditional_select(&sum[i], &diff[i], sub);
@@ -676,7 +692,7 @@ fn sub_mod(a: &Limbs, b: &Limbs, m: &Limbs) -> Limbs {
         let (d1, b1) = a[i].overflowing_sub(b[i]);
         let (d2, b2) = d1.overflowing_sub(borrow);
         diff[i] = d2;
-        borrow = u64::from(b1 || b2);
+        borrow = u64::from(b1) | u64::from(b2);
     }
     let mut added = [0u64; 4];
     let mut carry = 0u64;
@@ -684,7 +700,7 @@ fn sub_mod(a: &Limbs, b: &Limbs, m: &Limbs) -> Limbs {
         let (s1, c1) = diff[i].overflowing_add(m[i]);
         let (s2, c2) = s1.overflowing_add(carry);
         added[i] = s2;
-        carry = u64::from(c1 || c2);
+        carry = u64::from(c1) | u64::from(c2);
     }
     let fix = Choice::from(borrow as u8);
     let mut out = [0u64; 4];
@@ -701,9 +717,9 @@ fn reduce_mod_n(x: &Limbs) -> Limbs {
         let (d1, b1) = x[i].overflowing_sub(N_LIMBS[i]);
         let (d2, b2) = d1.overflowing_sub(borrow);
         diff[i] = d2;
-        borrow = u64::from(b1 || b2);
+        borrow = u64::from(b1) | u64::from(b2);
     }
-    let sub = Choice::from(u8::from(borrow == 0));
+    let sub = borrow.ct_eq(&0);
     let mut out = [0u64; 4];
     for i in 0..4 {
         out[i] = u64::conditional_select(&x[i], &diff[i], sub);
@@ -716,7 +732,7 @@ fn less_than(a: &Limbs, b: &Limbs) -> bool {
     for i in 0..4 {
         let (d1, b1) = a[i].overflowing_sub(b[i]);
         let (_, b2) = d1.overflowing_sub(borrow);
-        borrow = u64::from(b1 || b2);
+        borrow = u64::from(b1) | u64::from(b2);
     }
     bool::from(Choice::from(borrow as u8))
 }

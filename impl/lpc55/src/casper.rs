@@ -14,7 +14,7 @@ use cortex_m::asm::dsb;
 use krabi_crypto_hal::alg::PublicExp;
 use krabi_crypto_hal::{ErrorKind, ErrorType, ModExp};
 use lpc55_pac::CASPER;
-use subtle::{Choice, ConditionallySelectable};
+use subtle::{ConditionallySelectable, ConstantTimeEq};
 use zeroize::Zeroize;
 
 /// Base address of CASPER's low-word 4 KB SRAMX bank (SRAMX0: `0x0400_0000..0x0400_1000`).
@@ -51,13 +51,26 @@ pub struct Lpc55Casper {
 
 impl Lpc55Casper {
     /// Create a CASPER adapter owning the enabled `CASPER` peripheral.
-    pub fn new(peripheral: CASPER) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// Both interleaved 4 KB CASPER SRAMX banks (`0x0400_0000..0x0400_1000`
+    /// and `0x0400_4000..0x0400_5000`) must be exclusively reserved for this
+    /// adapter for its entire lifetime (not used by the linker, stack, DMA, or
+    /// another core), and those non-secure addresses must be accessible in the
+    /// current TrustZone security state (the Secure alias at `0x1400_0000` is
+    /// not used).
+    pub unsafe fn new(peripheral: CASPER) -> Self {
         let mut casper = Self {
             peripheral: ManuallyDrop::new(peripheral),
             poisoned: false,
         };
         casper.scrub_ram();
         casper
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     /// Scrub CASPER RAM and release the underlying `CASPER` peripheral, or
@@ -75,8 +88,12 @@ impl Lpc55Casper {
     }
 
     /// Zero both interleaved 4 KB CASPER SRAMX banks (`0x0400_0000..0x0400_1000`
-    /// and `0x0400_4000..0x0400_5000`).
+    /// and `0x0400_4000..0x0400_5000`). Skipped if the coprocessor is poisoned,
+    /// because a hung CASPER may still be accessing SRAMX.
     pub(crate) fn scrub_ram(&mut self) {
+        if self.poisoned {
+            return;
+        }
         self.peripheral.ctrl1.write(|w| unsafe { w.bits(0) });
         self.peripheral.status.write(|w| w.done().set_bit());
         compiler_fence(Ordering::SeqCst);
@@ -137,13 +154,22 @@ impl Lpc55Casper {
         if self.poisoned {
             return Err(ErrorKind::Poisoned);
         }
-        debug_assert!((1..=256).contains(&iter_count));
+        let max_word_off = CASPER_RAM_DWORDS * 2;
+        if !(1..=256).contains(&iter_count)
+            || ab_word_off >= max_word_off
+            || cd_word_off >= max_word_off
+            || res_word_off >= max_word_off
+            || (ab_word_off | cd_word_off | res_word_off) & 1 != 0
+        {
+            return Err(ErrorKind::InvalidInput);
+        }
 
         let ctrl0 = ((ab_word_off as u32) << 2) | ((cd_word_off as u32) << 18);
         let ctrl1 = ((iter_count - 1) as u32) | (opcode << 8) | ((res_word_off as u32) << 18);
 
         compiler_fence(Ordering::Release);
         dsb();
+        self.peripheral.status.write(|w| w.done().set_bit());
         self.peripheral.ctrl0.write(|w| unsafe { w.bits(ctrl0) });
         self.peripheral.ctrl1.write(|w| unsafe { w.bits(ctrl1) });
 
@@ -159,7 +185,7 @@ impl Lpc55Casper {
 
         self.poisoned = true;
         self.peripheral.ctrl1.write(|w| unsafe { w.bits(0) });
-        Err(ErrorKind::Poisoned)
+        Err(ErrorKind::Backend)
     }
 
     /// Hardware Montgomery multiplication for `k` 64-bit limbs (`4 <= k <= 64`):
@@ -202,18 +228,10 @@ impl Lpc55Casper {
 
         // Step 1: T = a * b (2k dwords).
         // In CASPER Mul6464, AB is the fixed 64-bit scalar and CD is the walking array.
+        // T[i + k] is zero prior to iteration i, so Mul6464FullSum cannot carry past it.
         self.run_op(off_b, off_a, off_t, k, OP_MUL6464_NOSUM)?;
         for i in 1..k {
-            let old_top = Self::read_u64(off_t + 2 * (i + k));
             self.run_op(off_b + 2 * i, off_a, off_t + 2 * i, k, OP_MUL6464_FULLSUM)?;
-            let new_top = Self::read_u64(off_t + 2 * (i + k));
-            // Branchless overflow check and unconditional carry propagation.
-            let mut c = u64::from(new_top.overflowing_sub(old_top).1);
-            for pos in (i + k + 1)..=(2 * k) {
-                let (sum, overflow) = Self::read_u64(off_t + 2 * pos).overflowing_add(c);
-                Self::write_u64(off_t + 2 * pos, sum);
-                c = u64::from(overflow);
-            }
         }
 
         // Step 2: Montgomery reduction in place.
@@ -243,10 +261,10 @@ impl Lpc55Casper {
             let (d1, b1) = ti.overflowing_sub(n[i]);
             let (d2, b2) = d1.overflowing_sub(borrow);
             diff[i] = d2;
-            borrow = u64::from(b1 || b2);
+            borrow = u64::from(b1) | u64::from(b2);
         }
         // Subtract n if top != 0 OR borrow == 0.
-        let do_sub = Choice::from(u8::from(top != 0 || borrow == 0));
+        let do_sub = !top.ct_eq(&0) | borrow.ct_eq(&0);
         for i in 0..k {
             let ti = Self::read_u64(off_t + 2 * (k + i));
             out[i] = u64::conditional_select(&ti, &diff[i], do_sub);
@@ -369,6 +387,9 @@ impl ModExp<PublicExp> for Lpc55Casper {
             // Convert back from Montgomery domain.
             self.mont_mul(k, &acc[..k], &one[..k], &n[..k], n0_prime, &mut tmp)?;
             limbs_to_be_bytes(&tmp[..k], out);
+            if !below(out, modulus) {
+                return Err(ErrorKind::Backend);
+            }
             Ok(())
         })();
 
