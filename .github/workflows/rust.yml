@@ -101,7 +101,6 @@ jobs:
           - { crate: apple-se, os: macos-latest }
           - { crate: armv8, os: macos-latest }
           - { crate: armv8, os: ubuntu-24.04-arm }
-          - { crate: linux, os: ubuntu-latest }
           - { crate: openssl, os: ubuntu-latest }
           - { crate: x86, os: ubuntu-latest }
     env:

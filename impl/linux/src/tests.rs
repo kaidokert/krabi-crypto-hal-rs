@@ -173,6 +173,18 @@ fn kernel_gcm_refuses_oversized_and_forged_requests() {
         Err(AeadError)
     );
     assert_eq!(buf, [0; 16], "buffer cleared on a failed open");
+
+    // Empty AAD and empty payload must still authenticate the tag.
+    let mut empty = [];
+    kernel
+        .seal(&key, &nonce, &[], &mut empty, &mut tag)
+        .unwrap();
+    kernel.open(&key, &nonce, &[], &mut empty, &tag).unwrap();
+    tag[0] ^= 0x01;
+    assert_eq!(
+        kernel.open(&key, &nonce, &[], &mut empty, &tag),
+        Err(AeadError)
+    );
 }
 
 fn uncompressed(point: &[u8; 64]) -> p256::EncodedPoint {

@@ -9,6 +9,7 @@ use krabi_crypto_hal::{
 };
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tpm2_protocol::TpmWriter;
 use tpm2_protocol::basic::{TpmHandle, TpmUint16};
 use tpm2_protocol::data::{
@@ -28,6 +29,9 @@ use tpm2_protocol::frame::{
 use zeroize::{Zeroize, Zeroizing};
 
 const TPM_BUF_CAP: usize = 4096;
+
+/// Monotonic instance ID so handles cannot be used across different `/dev/tpmrm0` opens.
+static NEXT_TPM_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum bytes requested per `TPM2_GetRandom`.
 pub(crate) const TPM_RANDOM_CHUNK: usize = 32;
@@ -106,13 +110,18 @@ pub(crate) fn marshal_get_random(want: u16, buf: &mut [u8]) -> Result<usize, Lin
 
 /// Decode a `TPM2_GetRandom` response into `out`, returning the byte count.
 pub(crate) fn parse_get_random(response: &[u8], out: &mut [u8]) -> Result<usize, LinuxError> {
-    let body = decode_response::<TpmGetRandomResponse>(response, TpmSt::NoSessions)?;
-    let bytes: &[u8] = &body.random_bytes;
-    if bytes.is_empty() || bytes.len() > out.len() {
-        return Err(ErrorKind::Backend.into());
-    }
-    out[..bytes.len()].copy_from_slice(bytes);
-    Ok(bytes.len())
+    let mut body = decode_response::<TpmGetRandomResponse>(response, TpmSt::NoSessions)?;
+    let result = {
+        let bytes: &[u8] = &body.random_bytes;
+        if bytes.is_empty() || bytes.len() > out.len() {
+            Err(ErrorKind::Backend.into())
+        } else {
+            out[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    };
+    body.random_bytes.zeroize();
+    result
 }
 
 fn ecc_public_template(
@@ -180,10 +189,14 @@ fn build_load_external(
 }
 
 /// A TPM 2.0 reached through `/dev/tpmrm0`.
-pub struct Tpm(File);
+pub struct Tpm {
+    file: File,
+    id: u64,
+}
 
 /// A transient object handle and the public point the TPM reported for it.
 pub struct TpmKey {
+    owner: u64,
     handle: TpmHandle,
     public: [u8; 64],
 }
@@ -191,12 +204,12 @@ pub struct TpmKey {
 impl Tpm {
     /// Open `/dev/tpmrm0`.
     pub fn open() -> Result<Self, LinuxError> {
-        OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .open("/dev/tpmrm0")
-            .map(Self)
-            .map_err(LinuxError::from)
+            .open("/dev/tpmrm0")?;
+        let id = NEXT_TPM_ID.fetch_add(1, Ordering::Relaxed);
+        Ok(Self { file, id })
     }
 
     /// Create a P-256 signing key inside the TPM.
@@ -213,16 +226,25 @@ impl Tpm {
         scalar: &[u8; 32],
         public: &[u8; 64],
     ) -> Result<SigningKey<EcdsaP256, TpmKey>, LinuxError> {
-        let cmd = build_load_external(scalar, public)?;
-        let resp: TpmLoadExternalResponse = match self.transact(&cmd, TpmSt::NoSessions, &[]) {
+        let mut cmd = build_load_external(scalar, public)?;
+        let resp: Result<TpmLoadExternalResponse, LinuxError> =
+            self.transact(&cmd, TpmSt::NoSessions, &[]);
+        if let Some(ref mut priv_area) = cmd.in_private
+            && let TpmuSensitiveComposite::Ecc(ref mut ecc) = priv_area.inner.sensitive
+        {
+            ecc.zeroize();
+        }
+        let resp = match resp {
             Ok(r) => r,
             // Format-one codes (bit 7 set) indicate a rejected parameter.
             Err(LinuxError::Tpm(code)) if matches!(TpmRc::try_from(code), Ok(TpmRc::Fmt1(_))) => {
                 return Err(ErrorKind::InvalidInput.into());
             }
+            Err(LinuxError::Os(libc::ENOMEM)) => return Err(ErrorKind::NoSlot.into()),
             Err(e) => return Err(e),
         };
         Ok(SigningKey::new(TpmKey {
+            owner: self.id,
             handle: resp.handles[0],
             public: *public,
         }))
@@ -241,11 +263,11 @@ impl Tpm {
                 .map_err(|_| LinuxError::Other(ErrorKind::Backend))?;
             writer.len()
         };
-        self.0.write_all(&tx[..len])?;
+        self.file.write_all(&tx[..len])?;
 
         let mut rx = Zeroizing::new(vec![0u8; TPM_BUF_CAP]);
         let n = loop {
-            match self.0.read(&mut rx[..]) {
+            match self.file.read(&mut rx[..]) {
                 Ok(n) => break n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e.into()),
@@ -261,14 +283,19 @@ impl Tpm {
                 handles: [],
                 bytes_requested: TpmUint16::from(want),
             };
-            let resp: TpmGetRandomResponse = self.transact(&cmd, TpmSt::NoSessions, &[])?;
-            let bytes: &[u8] = &resp.random_bytes;
-            if bytes.is_empty() || bytes.len() > out.len() {
-                return Err(ErrorKind::Backend.into());
-            }
-            let (head, rest) = out.split_at_mut(bytes.len());
-            head.copy_from_slice(bytes);
-            out = rest;
+            let mut resp: TpmGetRandomResponse = self.transact(&cmd, TpmSt::NoSessions, &[])?;
+            let n = {
+                let bytes: &[u8] = &resp.random_bytes;
+                if bytes.is_empty() || bytes.len() > out.len() {
+                    resp.random_bytes.zeroize();
+                    return Err(ErrorKind::Backend.into());
+                }
+                let (head, _) = out.split_at_mut(bytes.len());
+                head.copy_from_slice(bytes);
+                bytes.len()
+            };
+            resp.random_bytes.zeroize();
+            out = &mut out[n..];
         }
         Ok(())
     }
@@ -294,7 +321,11 @@ impl Tpm {
             creation_pcr: TpmlPcrSelection::default(),
         };
         let resp: TpmCreatePrimaryResponse =
-            self.transact(&cmd, TpmSt::Sessions, &[pw_session()])?;
+            match self.transact(&cmd, TpmSt::Sessions, &[pw_session()]) {
+                Ok(r) => r,
+                Err(LinuxError::Os(libc::ENOMEM)) => return Err(ErrorKind::NoSlot.into()),
+                Err(e) => return Err(e),
+            };
         let handle = resp.handles[0];
         let point = match &resp.out_public.inner.unique {
             TpmuPublicId::Ecc(pt) => {
@@ -306,7 +337,11 @@ impl Tpm {
             _ => Err(ErrorKind::Backend.into()),
         };
         match point {
-            Ok(public) => Ok(TpmKey { handle, public }),
+            Ok(public) => Ok(TpmKey {
+                owner: self.id,
+                handle,
+                public,
+            }),
             Err(e) => {
                 let _ = self.flush(handle);
                 Err(e)
@@ -354,6 +389,10 @@ impl KeyExchange<P256> for Tpm {
         shared: &mut [u8; 32],
     ) -> Result<(), LinuxError> {
         let key = secret.into_inner();
+        if key.owner != self.id {
+            shared.zeroize();
+            return Err(ErrorKind::InvalidInput.into());
+        }
         let x = Tpm2bEccParameter::try_from(&peer[..32])
             .map_err(|_| LinuxError::Other(ErrorKind::InvalidInput))?;
         let y = Tpm2bEccParameter::try_from(&peer[32..])
@@ -366,7 +405,12 @@ impl KeyExchange<P256> for Tpm {
         };
         let result = self
             .transact::<_, TpmEcdhZGenResponse>(&cmd, TpmSt::Sessions, &[pw_session()])
-            .and_then(|resp| pad_nonzero_coordinate(&resp.out_point.inner.x, shared));
+            .and_then(|mut resp| {
+                let r = pad_nonzero_coordinate(&resp.out_point.inner.x, shared);
+                resp.out_point.inner.x.zeroize();
+                resp.out_point.inner.y.zeroize();
+                r
+            });
         let result = result.and(self.flush(key.handle));
         if result.is_err() {
             shared.zeroize();
@@ -378,7 +422,11 @@ impl KeyExchange<P256> for Tpm {
     }
 
     fn discard_secret(&mut self, secret: Secret<P256, TpmKey>) -> Result<(), LinuxError> {
-        self.flush(secret.into_inner().handle)
+        let key = secret.into_inner();
+        if key.owner != self.id {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.flush(key.handle)
     }
 }
 
@@ -405,6 +453,10 @@ impl Sign<EcdsaP256> for Tpm {
         _entropy: &[u8; 32],
         signature: &mut [u8; 64],
     ) -> Result<(), LinuxError> {
+        if key.as_inner().owner != self.id {
+            signature.zeroize();
+            return Err(ErrorKind::InvalidInput.into());
+        }
         let digest = Tpm2bDigest::try_from(&input[..])
             .map_err(|_| LinuxError::Other(ErrorKind::InvalidInput))?;
         let cmd = TpmSignCommand {
@@ -441,7 +493,11 @@ impl Sign<EcdsaP256> for Tpm {
         &mut self,
         key: SigningKey<EcdsaP256, TpmKey>,
     ) -> Result<(), LinuxError> {
-        self.flush(key.into_inner().handle)
+        let key = key.into_inner();
+        if key.owner != self.id {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.flush(key.handle)
     }
 }
 

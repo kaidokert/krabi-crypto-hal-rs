@@ -258,8 +258,10 @@ impl Aead<Aes128Gcm> for KernelCrypto {
             let len = aad
                 .len()
                 .checked_add(buf.len())
-                .and_then(|n| n.checked_add(16));
-            let mut out = vec![0u8; len.ok_or(ErrorKind::Length)?];
+                .and_then(|n| n.checked_add(16))
+                .filter(|&n| n <= MAX_AEAD_REQUEST)
+                .ok_or(ErrorKind::Length)?;
+            let mut out = vec![0u8; len];
             let op = sys::accept(key.as_inner())?;
             sys::aead(&op, true, nonce, aad, buf, None, &mut out)?;
             let (ciphertext, computed) = out[aad.len()..].split_at(buf.len());
@@ -283,6 +285,12 @@ impl Aead<Aes128Gcm> for KernelCrypto {
     ) -> Result<(), AeadError> {
         let result = (|| {
             let len = aad.len().checked_add(buf.len()).ok_or(ErrorKind::Length)?;
+            if len
+                .checked_add(tag.len())
+                .is_none_or(|n| n > MAX_AEAD_REQUEST)
+            {
+                return Err(ErrorKind::Length.into());
+            }
             let mut out = vec![0u8; len];
             let op = sys::accept(key.as_inner())?;
             let outcome = sys::aead(&op, false, nonce, aad, buf, Some(tag), &mut out)

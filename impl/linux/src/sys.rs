@@ -6,7 +6,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 /// Maximum bytes per AEAD request (AAD + payload + tag).
 ///
-/// Capped below the kernel socket send-buffer floor to avoid blocking `sendmsg`.
+/// The operation socket's send buffer (`SO_SNDBUF`) must also fit the queued
+/// request; requests exceeding the socket's send buffer fail with
+/// `EMSGSIZE` rather than blocking `sendmsg`.
 pub const MAX_AEAD_REQUEST: usize = 60 * 1024;
 
 /// Run a system call, retrying while a signal interrupts it.
@@ -159,6 +161,28 @@ union Control {
     bytes: [u8; 128],
 }
 
+fn check_send_buffer(op: &OwnedFd, needed: usize) -> io::Result<()> {
+    let mut sndbuf: libc::c_int = 0;
+    let mut optlen = mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `sndbuf` and `optlen` are valid out-parameters for `SO_SNDBUF`.
+    retry(|| unsafe {
+        libc::getsockopt(
+            op.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw mut sndbuf).cast(),
+            &raw mut optlen,
+        )
+    })?;
+    // Linux doubles the requested SO_SNDBUF value internally to account for
+    // sk_buff overhead; require half of the reported value to hold `needed`.
+    let usable = usize::try_from(sndbuf).unwrap_or(0) / 2;
+    if needed > usable {
+        return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
+    }
+    Ok(())
+}
+
 /// One AEAD operation. The kernel's input is `aad`, then `payload`, then
 /// `tag` when decrypting; `out` receives the associated data followed by the
 /// result.
@@ -193,6 +217,7 @@ pub fn aead(
         .try_fold(0usize, |sum, part| sum.checked_add(part.len()))
         .filter(|&total| total <= MAX_AEAD_REQUEST)
         .ok_or_else(|| invalid("AEAD request too long"))?;
+    check_send_buffer(op, total)?;
 
     let mut iov = [libc::iovec {
         iov_base: std::ptr::null_mut(),
@@ -250,5 +275,20 @@ pub fn aead(
     if sent as usize != total {
         return Err(invalid("kernel accepted only part of the AEAD request"));
     }
-    read_exact(op, out)
+    // A zero-length `read` on Linux returns 0 without invoking AF_ALG receive,
+    // which would skip authentication when AAD and payload are both empty.
+    if out.is_empty() {
+        let mut scratch = [0u8; 1];
+        // SAFETY: `scratch` is writable for 1 byte.
+        let got = retry(|| unsafe {
+            libc::read(op.as_raw_fd(), scratch.as_mut_ptr().cast(), scratch.len())
+        })?;
+        if got == 0 {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::InvalidData.into())
+        }
+    } else {
+        read_exact(op, out)
+    }
 }
