@@ -303,12 +303,16 @@ impl KeyExchange<P256> for Lpc55Casper {
                 Some(pt) => pt,
                 None => return Err(ErrorKind::InvalidInput),
             };
-            let prod = scalar_mul(self, &scalar, &peer_pt)?;
-            let Some((x, _)) = prod.to_affine(self)? else {
+            let mut prod = Zeroizing::new(scalar_mul(self, &scalar, &peer_pt)?);
+            let Some((mut x, mut y)) = prod.to_affine(self)? else {
+                prod.zeroize();
                 return Err(ErrorKind::InvalidInput);
             };
+            prod.zeroize();
+            y.zeroize();
             let mut out = Zeroizing::new([0u8; 32]);
             limbs_to_be32(&x, &mut out[..]);
+            x.zeroize();
             if bool::from(out.ct_eq(&[0u8; 32])) {
                 return Err(ErrorKind::InvalidInput);
             }
@@ -407,6 +411,14 @@ struct Point {
     x: Limbs,
     y: Limbs,
     z: Limbs,
+}
+
+impl Zeroize for Point {
+    fn zeroize(&mut self) {
+        self.x.zeroize();
+        self.y.zeroize();
+        self.z.zeroize();
+    }
 }
 
 impl Point {
@@ -579,17 +591,19 @@ fn point_double(casper: &mut Lpc55Casper, p: &Point) -> Result<Point, ErrorKind>
 /// Constant-time 256-bit scalar multiplication using complete addition and
 /// doubling.
 fn scalar_mul(casper: &mut Lpc55Casper, scalar: &Limbs, base: &Point) -> Result<Point, ErrorKind> {
-    let mut acc = Point::IDENTITY;
+    let mut acc = Zeroizing::new(Point::IDENTITY);
     for limb_idx in (0..4).rev() {
         let limb = scalar[limb_idx];
         for bit in (0..64).rev() {
-            acc = point_double(casper, &acc)?;
-            let added = point_add(casper, &acc, base)?;
+            let mut doubled = Zeroizing::new(point_double(casper, &acc)?);
+            let mut added = Zeroizing::new(point_add(casper, &doubled, base)?);
             let select = Choice::from(((limb >> bit) & 1) as u8);
-            acc = Point::conditional_select(&acc, &added, select);
+            *acc = Point::conditional_select(&doubled, &added, select);
+            doubled.zeroize();
+            added.zeroize();
         }
     }
-    Ok(acc)
+    Ok(*acc)
 }
 
 #[inline]

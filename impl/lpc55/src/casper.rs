@@ -1,12 +1,15 @@
 //! Hardware `CASPER` coprocessor adapter for modular exponentiation and
 //! multi-precision Montgomery multiplication on NXP LPC55S6x.
 //!
-//! Uses CASPER's dedicated 8 KB SRAMX window (`0x0400_0000..0x0400_2000`) for
-//! 64x64->128-bit hardware MAC operations (`Mul6464NoSum` and `Mul6464FullSum`)
-//! and scrubs the entire CASPER RAM window on every return path and on `Drop`.
+//! Uses CASPER's two interleaved 4 KB SRAMX banks (`0x0400_0000..0x0400_1000`
+//! and `0x0400_4000..0x0400_5000`) for 64x64->128-bit hardware MAC operations
+//! (`Mul6464NoSum` and `Mul6464FullSum`) and scrubs both banks on every return
+//! path and on `Drop`.
 
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{Ordering, compiler_fence};
+
+use cortex_m::asm::dsb;
 
 use krabi_crypto_hal::alg::PublicExp;
 use krabi_crypto_hal::{ErrorKind, ErrorType, ModExp};
@@ -38,9 +41,9 @@ const SPIN_LIMIT: usize = 500_000;
 /// Hardware `CASPER` machine owning the LPC55S6x `CASPER` peripheral.
 ///
 /// The caller must enable the `CASPER` AHB clock (`SYSCON.AHBCLKCTRL2`),
-/// release its reset (`SYSCON.PRESETCTRL2`), and ensure nothing else uses
-/// CASPER's 8 KB SRAMX region (`0x0400_0000..0x0400_2000`) while this adapter
-/// is active.
+/// release its reset (`SYSCON.PRESETCTRL2`), and reserve both interleaved 4 KB
+/// CASPER SRAMX banks (`0x0400_0000..0x0400_1000` and
+/// `0x0400_4000..0x0400_5000`) exclusively for this adapter while it is active.
 pub struct Lpc55Casper {
     peripheral: ManuallyDrop<CASPER>,
     poisoned: bool,
@@ -77,9 +80,11 @@ impl Lpc55Casper {
         self.peripheral.ctrl1.write(|w| unsafe { w.bits(0) });
         self.peripheral.status.write(|w| w.done().set_bit());
         compiler_fence(Ordering::SeqCst);
+        dsb();
         for dword in 0..CASPER_RAM_DWORDS {
             Self::write_dword(dword, 0);
         }
+        dsb();
         compiler_fence(Ordering::SeqCst);
     }
 
@@ -138,6 +143,7 @@ impl Lpc55Casper {
         let ctrl1 = ((iter_count - 1) as u32) | (opcode << 8) | ((res_word_off as u32) << 18);
 
         compiler_fence(Ordering::Release);
+        dsb();
         self.peripheral.ctrl0.write(|w| unsafe { w.bits(ctrl0) });
         self.peripheral.ctrl1.write(|w| unsafe { w.bits(ctrl1) });
 
@@ -145,6 +151,7 @@ impl Lpc55Casper {
             let status = self.peripheral.status.read();
             if status.done().is_completed() {
                 self.peripheral.status.write(|w| w.done().set_bit());
+                dsb();
                 compiler_fence(Ordering::Acquire);
                 return Ok(());
             }
@@ -200,15 +207,12 @@ impl Lpc55Casper {
             let old_top = Self::read_u64(off_t + 2 * (i + k));
             self.run_op(off_b + 2 * i, off_a, off_t + 2 * i, k, OP_MUL6464_FULLSUM)?;
             let new_top = Self::read_u64(off_t + 2 * (i + k));
-            if new_top < old_top {
-                let mut pos = i + k + 1;
-                let mut c = 1u64;
-                while c != 0 && pos <= 2 * k {
-                    let (sum, overflow) = Self::read_u64(off_t + 2 * pos).overflowing_add(c);
-                    Self::write_u64(off_t + 2 * pos, sum);
-                    c = u64::from(overflow);
-                    pos += 1;
-                }
+            // Branchless overflow check and unconditional carry propagation.
+            let mut c = u64::from(new_top.overflowing_sub(old_top).1);
+            for pos in (i + k + 1)..=(2 * k) {
+                let (sum, overflow) = Self::read_u64(off_t + 2 * pos).overflowing_add(c);
+                Self::write_u64(off_t + 2 * pos, sum);
+                c = u64::from(overflow);
             }
         }
 
@@ -222,13 +226,11 @@ impl Lpc55Casper {
             let old_top = Self::read_u64(off_t + 2 * (i + k));
             self.run_op(off_m, off_n, off_t + 2 * i, k, OP_MUL6464_FULLSUM)?;
             let new_top = Self::read_u64(off_t + 2 * (i + k));
-            let mut c = u64::from(new_top < old_top);
-            let mut pos = i + k + 1;
-            while pos <= 2 * k {
+            let mut c = u64::from(new_top.overflowing_sub(old_top).1);
+            for pos in (i + k + 1)..=(2 * k) {
                 let (sum, overflow) = Self::read_u64(off_t + 2 * pos).overflowing_add(c);
                 Self::write_u64(off_t + 2 * pos, sum);
                 c = u64::from(overflow);
-                pos += 1;
             }
         }
 
