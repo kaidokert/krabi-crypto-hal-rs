@@ -16,8 +16,22 @@ use krabi_crypto_hal::{
     Error, ErrorKind, ErrorType, KeyExchange, KxParams, Secret, Sign, SignParams, SigningKey,
 };
 
-/// A private key held by the enclave. Not `Clone`: the handle is the key.
-pub struct EnclaveKey(SecKey);
+/// A P-256 signing key held by the enclave. Not `Clone`: the handle is the
+/// key.
+pub struct EnclaveSigningKey(SecKey);
+
+/// A P-256 key-exchange secret held by the enclave. A separate type from
+/// [`EnclaveSigningKey`] so an unwrapped signing key cannot be rewrapped as a
+/// [`Secret`] and used for ECDH, or the reverse.
+///
+/// ```compile_fail
+/// use krabi_crypto_hal::{Secret, alg::P256};
+/// use krabi_crypto_hal_apple_se::{EnclaveSecret, SecureEnclave};
+///
+/// let key = SecureEnclave::new().generate_signing_key().unwrap();
+/// let _: Secret<P256, EnclaveSecret> = Secret::new(key.into_inner());
+/// ```
+pub struct EnclaveSecret(SecKey);
 
 /// A failed enclave operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,8 +63,8 @@ impl Error for EnclaveError {
             // errSecInteractionNotAllowed
             Self::Status(-34018 | -25293 | -128 | -25308) => ErrorKind::Denied,
             Self::Status(-4) => ErrorKind::Unsupported,
-            // errSecParam
-            Self::Status(-50) => ErrorKind::InvalidInput,
+            // errSecParam, errSecDecode
+            Self::Status(-50 | -26275) => ErrorKind::InvalidInput,
             Self::Status(_) => ErrorKind::Backend,
             Self::Other(kind) => kind,
         }
@@ -73,11 +87,12 @@ impl SecureEnclave {
     /// enclave.
     pub fn generate_signing_key(
         &mut self,
-    ) -> Result<SigningKey<EcdsaP256, EnclaveKey>, EnclaveError> {
-        self.create_key().map(SigningKey::new)
+    ) -> Result<SigningKey<EcdsaP256, EnclaveSigningKey>, EnclaveError> {
+        self.create_key()
+            .map(|key| SigningKey::new(EnclaveSigningKey(key)))
     }
 
-    fn create_key(&mut self) -> Result<EnclaveKey, EnclaveError> {
+    fn create_key(&mut self) -> Result<SecKey, EnclaveError> {
         let bits = CfNumber::from_i32(256).ok_or(ErrorKind::Backend)?;
         let mut private = CfDict::new().ok_or(ErrorKind::Backend)?;
         private.set(Const::IsPermanent, &Const::False);
@@ -86,14 +101,12 @@ impl SecureEnclave {
         params.set(Const::KeySizeInBits, &bits);
         params.set(Const::TokenId, &Const::TokenIdSecureEnclave);
         params.set(Const::PrivateKeyAttrs, &private);
-        SecKey::create_random(&params)
-            .map(EnclaveKey)
-            .map_err(EnclaveError::from)
+        SecKey::create_random(&params).map_err(EnclaveError::from)
     }
 
-    fn export_public(&mut self, key: &EnclaveKey, out: &mut [u8; 64]) -> Result<(), EnclaveError> {
+    fn export_public(&mut self, key: &SecKey, out: &mut [u8; 64]) -> Result<(), EnclaveError> {
         out.fill(0);
-        let public = key.0.public_key().ok_or(ErrorKind::Backend)?;
+        let public = key.public_key().ok_or(ErrorKind::Backend)?;
         let data = public.external_representation()?;
         // X9.63: 0x04 || X || Y; strip the uncompressed tag byte.
         let [0x04, raw @ ..] = data.as_bytes() else {
@@ -107,7 +120,10 @@ impl SecureEnclave {
 #[cfg(test)]
 impl SecureEnclave {
     /// Whether the OS will hand over the private scalar. Expected: no.
-    pub(crate) fn private_key_exports(&mut self, key: &EnclaveKey) -> Result<usize, EnclaveError> {
+    pub(crate) fn private_key_exports(
+        &mut self,
+        key: &EnclaveSigningKey,
+    ) -> Result<usize, EnclaveError> {
         let data = key.0.external_representation()?;
         Ok(data.as_bytes().len())
     }
@@ -160,21 +176,21 @@ impl ErrorType for SecureEnclave {
 }
 
 impl SignParams<EcdsaP256> for SecureEnclave {
-    type SigningKey = EnclaveKey;
+    type SigningKey = EnclaveSigningKey;
 }
 
 impl Sign<EcdsaP256> for SecureEnclave {
     fn public_key(
         &mut self,
-        key: &SigningKey<EcdsaP256, EnclaveKey>,
+        key: &SigningKey<EcdsaP256, EnclaveSigningKey>,
         out: &mut [u8; 64],
     ) -> Result<(), EnclaveError> {
-        self.export_public(key.as_inner(), out)
+        self.export_public(&key.as_inner().0, out)
     }
 
     fn sign(
         &mut self,
-        key: &SigningKey<EcdsaP256, EnclaveKey>,
+        key: &SigningKey<EcdsaP256, EnclaveSigningKey>,
         hash: &[u8; 32],
         // The enclave draws its own nonce and takes no caller entropy.
         _entropy: &[u8; 32],
@@ -188,7 +204,7 @@ impl Sign<EcdsaP256> for SecureEnclave {
 }
 
 impl KxParams<P256> for SecureEnclave {
-    type Secret = EnclaveKey;
+    type Secret = EnclaveSecret;
 }
 
 impl KeyExchange<P256> for SecureEnclave {
@@ -197,16 +213,16 @@ impl KeyExchange<P256> for SecureEnclave {
         // Ignored: the scalar is generated inside the enclave.
         _entropy: &[u8; 32],
         public: &mut [u8; 64],
-    ) -> Result<Secret<P256, EnclaveKey>, EnclaveError> {
+    ) -> Result<Secret<P256, EnclaveSecret>, EnclaveError> {
         public.fill(0);
         let key = self.create_key()?;
         self.export_public(&key, public)?;
-        Ok(Secret::new(key))
+        Ok(Secret::new(EnclaveSecret(key)))
     }
 
     fn agree(
         &mut self,
-        secret: Secret<P256, EnclaveKey>,
+        secret: Secret<P256, EnclaveSecret>,
         peer: &[u8; 64],
         shared: &mut [u8; 32],
     ) -> Result<(), EnclaveError> {
@@ -226,7 +242,13 @@ impl KeyExchange<P256> for SecureEnclave {
         let empty = CfDict::new().ok_or(ErrorKind::Backend)?;
         let out = secret.0.key_exchange(&peer_key, &empty)?;
         *shared = out.as_bytes().try_into().map_err(|_| ErrorKind::Backend)?;
-        if shared.iter().all(|&b| b == 0) {
+        // Accumulate over every octet: the shared secret is secret, so the
+        // check must not stop at its first non-zero octet.
+        if shared
+            .iter()
+            .fold(0u8, |acc, &b| core::hint::black_box(acc | b))
+            == 0
+        {
             return Err(ErrorKind::InvalidInput.into());
         }
         Ok(())

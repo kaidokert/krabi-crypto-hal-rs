@@ -1,31 +1,8 @@
-use crate::{SecureEnclave, der_to_raw};
-use krabi_crypto_hal::alg::{EcdsaP256, P256, Sha256};
-use krabi_crypto_hal::{Error as _, ErrorKind, Hash, KeyExchange, Secret, Sign, SigningKey};
-use krabi_crypto_hal_armv8::Armv8Sha256;
+use crate::{EnclaveSigningKey, SecureEnclave, der_to_raw};
+use krabi_crypto_hal::alg::{EcdsaP256, P256};
+use krabi_crypto_hal::{Error as _, ErrorKind, KeyExchange, Secret, Sign, SigningKey};
 use p256::ecdsa::signature::hazmat::PrehashVerifier;
 use sha2::Digest;
-
-/// Hashes on one machine and signs on another through the HAL traits.
-fn sign_message<H, S>(
-    hasher: &mut H,
-    signer: &mut S,
-    key: &SigningKey<EcdsaP256, S::SigningKey>,
-    message: &[u8],
-    // Fresh per call: a constant would defeat hedging on software signers.
-    entropy: &[u8; 32],
-) -> Result<[u8; 64], ErrorKind>
-where
-    H: Hash<Sha256>,
-    S: Sign<EcdsaP256>,
-{
-    let mut digest = [0u8; 32];
-    hasher.digest(message, &mut digest).map_err(|e| e.kind())?;
-    let mut signature = [0u8; 64];
-    signer
-        .sign(key, &digest, entropy, &mut signature)
-        .map_err(|e| e.kind())?;
-    Ok(signature)
-}
 
 fn fresh_entropy() -> [u8; 32] {
     let mut out = [0u8; 32];
@@ -39,16 +16,17 @@ fn sec1(raw: &[u8; 64]) -> [u8; 65] {
     out
 }
 
-/// An enclave and one signing key, or `None` where no Secure Enclave is
-/// accessible (such as a virtual machine or unentitled process).
-fn enclave() -> Option<(SecureEnclave, SigningKey<EcdsaP256, crate::EnclaveKey>)> {
+/// An enclave and one signing key, or `None` where the Secure Enclave is
+/// absent or refused to this process. Any other failure is a defect.
+fn enclave() -> Option<(SecureEnclave, SigningKey<EcdsaP256, EnclaveSigningKey>)> {
     let mut enclave = SecureEnclave::new();
     match enclave.generate_signing_key() {
         Ok(key) => Some((enclave, key)),
-        Err(e) => {
+        Err(e) if matches!(e.kind(), ErrorKind::Denied | ErrorKind::Unsupported) => {
             eprintln!("skipped: no usable Secure Enclave ({e:?})");
             None
         }
+        Err(e) => panic!("enclave key generation failed: {e:?}"),
     }
 }
 
@@ -57,20 +35,21 @@ fn signature_verifies_in_software() {
     let Some((mut enclave, key)) = enclave() else {
         return;
     };
-    let Some(mut cpu) = Armv8Sha256::detect() else {
-        return;
-    };
     let mut public = [0u8; 64];
     enclave.public_key(&key, &mut public).unwrap();
 
     let message = b"CertificateVerify content";
-    let signature = sign_message(&mut cpu, &mut enclave, &key, message, &fresh_entropy()).unwrap();
+    let digest: [u8; 32] = sha2::Sha256::digest(message).into();
+    let mut signature = [0u8; 64];
+    enclave
+        .sign(&key, &digest, &fresh_entropy(), &mut signature)
+        .unwrap();
 
     let verifier = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1(&public)).unwrap();
     let signature = p256::ecdsa::Signature::from_slice(&signature).unwrap();
     verifier
         .verify_prehash(&sha2::Sha256::digest(message), &signature)
-        .expect("enclave signature over an ARMv8-hashed digest");
+        .expect("enclave signature over a SHA-256 digest");
     enclave.destroy_signing_key(key).unwrap();
 }
 
@@ -141,12 +120,27 @@ fn der_parser_is_strict() {
         )
         .is_some()
     );
+    // A full-width r with its top bit set: 33 octets on the wire.
+    let mut wide = vec![0x30, 0x26, 0x02, 0x21, 0x00];
+    wide.extend_from_slice(&[0x80; 32]);
+    wide.extend_from_slice(&[0x02, 0x01, 0x07]);
+    assert!(der_to_raw(&wide, &mut out).is_some());
+    assert_eq!((&out[..32], out[63]), (&[0x80; 32][..], 7));
+    // 33 significant octets do not fit a P-256 scalar.
+    let mut long = vec![0x30, 0x27, 0x02, 0x22, 0x00, 0x80];
+    long.extend_from_slice(&[0x01; 32]);
+    long.extend_from_slice(&[0x02, 0x01, 0x07]);
+    assert!(der_to_raw(&long, &mut out).is_none());
     for bad in [
-        &[0x30, 0x07, 0x02, 0x01, 0x05, 0x02, 0x01, 0x07, 0x00][..], // trailing octet
-        &[0x30, 0x05, 0x02, 0x00, 0x02, 0x01, 0x07],                 // empty INTEGER
-        &[0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x07],           // r = 0
-        &[0x30, 0x07, 0x02, 0x02, 0x00, 0x05, 0x02, 0x01, 0x07],     // non-minimal
-        &[0x30, 0x06, 0x02, 0x01, 0x85, 0x02, 0x01, 0x07],           // negative
+        &[][..],
+        &[0x30],
+        &[0x30, 0x06, 0x02],
+        &[0x30, 0x06, 0x02, 0x01, 0x05, 0x02, 0x01], // truncated s
+        &[0x30, 0x07, 0x02, 0x01, 0x05, 0x02, 0x01, 0x07, 0x00], // trailing octet
+        &[0x30, 0x05, 0x02, 0x00, 0x02, 0x01, 0x07], // empty INTEGER
+        &[0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x07], // r = 0
+        &[0x30, 0x07, 0x02, 0x02, 0x00, 0x05, 0x02, 0x01, 0x07], // non-minimal
+        &[0x30, 0x06, 0x02, 0x01, 0x85, 0x02, 0x01, 0x07], // negative
     ] {
         assert!(der_to_raw(bad, &mut out).is_none(), "{bad:x?}");
     }
