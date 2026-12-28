@@ -12,8 +12,10 @@ description = "NXP LPC55S6x hardware cryptography adapter for krabi-crypto-hal."
 
 [dependencies]
 krabi-crypto-hal = { path = "../../krabi-crypto-hal" }
+rand_core = { version = "0.10", default-features = false }
 subtle = { version = "2.6", default-features = false }
 zeroize = { version = "1.8", default-features = false }
 
 [target.'cfg(target_arch = "arm")'.dependencies]
+cortex-m = "0.7"
 lpc55-pac = "0.5"
